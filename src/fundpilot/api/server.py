@@ -29,18 +29,22 @@ from fundpilot.api.schemas import (
     RagIngestRequest,
     RecommendRequest,
     RiskSimRequest,
+    Trading212SyncRequest,
 )
 from fundpilot.config import (
     FRONTEND_DIR,
     LAST_SNAPSHOT_FILE,
     MONITOR_STATE_FILE,
     RAG_INDEX_DIR,
+    add_tickers_to_watchlist,
+    get_t212_config,
     load_json,
     load_settings,
     load_watchlist,
     utc_now_iso,
 )
 from fundpilot.data.price_provider import fetch_ohlcv_bars
+from fundpilot.data.trading212 import Trading212Client, Trading212Error
 from fundpilot.db.repository import FundPilotRepository
 from fundpilot.db.session import DatabaseManager, get_db_manager
 from fundpilot.infra.event_bus import BaseEventBus, create_event_bus
@@ -171,6 +175,70 @@ def create_app(
         saved = await repo.set_focus_tickers(req.tickers)
         return {"tickers": saved}
 
+    # ── Trading 212 Read-Only Broker Sync ─────────────────────────────────────
+
+    @application.get("/api/broker/t212/status")
+    async def t212_status():
+        cfg = get_t212_config()
+        portfolio = await repo.get_broker_portfolio("trading212")
+        return {
+            "configured": bool(cfg["api_key"]),
+            "has_secret": bool(cfg["api_secret"]),
+            "env": cfg["env"],
+            "positions_count": len(portfolio["positions"]),
+            "synced_at": portfolio["synced_at"],
+        }
+
+    @application.get("/api/broker/t212/portfolio")
+    async def t212_portfolio():
+        cfg = get_t212_config()
+        data = await repo.get_broker_portfolio("trading212")
+        return {
+            "configured": bool(cfg["api_key"]),
+            "env": cfg["env"],
+            **data,
+        }
+
+    @application.post("/api/broker/t212/sync")
+    async def t212_sync(req: Trading212SyncRequest):
+        try:
+            client = Trading212Client()
+            if not client.is_configured:
+                raise HTTPException(
+                    400,
+                    "Trading 212 API credentials not configured. Copy .env.example to .env and set TRADING212_API_KEY & TRADING212_API_SECRET.",
+                )
+
+            synced = await asyncio.to_thread(client.sync_snapshot)
+            positions = synced["positions"]
+            account = synced["account"]
+            saved_count = await repo.save_broker_sync(
+                broker="trading212",
+                account=account,
+                positions=positions,
+            )
+
+            pos_tickers = [p["ticker"] for p in positions if p.get("ticker")]
+            if req.sync_watchlist and pos_tickers:
+                add_tickers_to_watchlist(pos_tickers)
+            if req.pin_to_focus and pos_tickers:
+                existing_focus = await repo.list_focus_tickers()
+                await repo.set_focus_tickers(existing_focus + pos_tickers)
+
+            _get_cache().clear()
+            return {
+                "ok": True,
+                "saved_positions": saved_count,
+                **synced,
+            }
+        except HTTPException:
+            raise
+        except Trading212Error as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:
+            logger.exception("/api/broker/t212/sync failed")
+            raise HTTPException(500, str(exc)) from exc
+
     @application.get("/api/settings")
     async def get_settings():
         return load_settings()
@@ -271,8 +339,24 @@ def create_app(
     async def quant_risk_simulation(req: RiskSimRequest):
         """Run correlated Monte Carlo VaR/CVaR, Efficient Frontier, and real correlation matrix."""
         try:
+            weight_map: dict[str, float] | None = None
+            weight_source = "equal"
+
             if req.tickers:
                 chosen = [t.upper().strip() for t in req.tickers if t.strip()][:15]
+                if req.weights and len(req.weights) == len(chosen):
+                    weight_map = dict(zip(chosen, req.weights, strict=True))
+                    weight_source = "custom"
+            elif req.use_broker_weights:
+                broker_pf = await repo.get_broker_portfolio("trading212")
+                broker_pos = [p for p in broker_pf["positions"] if p.get("market_value", 0) > 0][:15]
+                if len(broker_pos) < 2:
+                    raise ValueError(
+                        "Need at least 2 synced Trading 212 positions with positive market value. Sync Trading 212 first."
+                    )
+                chosen = [p["ticker"] for p in broker_pos]
+                weight_map = {p["ticker"]: float(p["weight"]) for p in broker_pos}
+                weight_source = "trading212"
             else:
                 focus = await repo.list_focus_tickers()
                 chosen = focus[:12] if len(focus) >= 2 else load_watchlist()[:6]
@@ -286,11 +370,17 @@ def create_app(
                 mu = log_ret.mean().to_numpy()
                 cov = log_ret.cov().to_numpy()
 
+                aligned_weights = (
+                    [weight_map[c] for c in cols]
+                    if (weight_map is not None and all(c in weight_map for c in cols))
+                    else None
+                )
+
                 mc = simulate_portfolio_mc(
                     cols,
                     mu,
                     cov,
-                    weights=req.weights,
+                    weights=aligned_weights,
                     n_paths=req.n_paths,
                     horizon_days=req.horizon_days,
                     backend=req.backend,
@@ -299,8 +389,19 @@ def create_app(
                 frontier = simulate_efficient_frontier(
                     cols, mu, cov, n_portfolios=50_000, backend=req.backend
                 )
+                current_weights = {
+                    t: round(float(w), 4) for t, w in zip(mc.tickers, mc.weights, strict=True)
+                }
+                opt_weights = frontier["max_sharpe"]["weights"]
+                rebalance_delta = {
+                    t: round(float(opt_weights.get(t, 0.0)) - float(current_weights.get(t, 0.0)), 4)
+                    for t in mc.tickers
+                }
                 return {
                     "period": req.period,
+                    "weight_source": weight_source,
+                    "current_weights": current_weights,
+                    "rebalance_delta_to_max_sharpe": rebalance_delta,
                     "trading_days": len(log_ret),
                     "monte_carlo": mc.to_dict(),
                     "efficient_frontier": frontier,
@@ -408,6 +509,26 @@ def create_app(
 
         try:
             watchlist = load_watchlist()
+            broker_pf = await repo.get_broker_portfolio("trading212")
+            broker_context = (
+                {
+                    "account": broker_pf["account"],
+                    "positions": [
+                        {
+                            "ticker": p["ticker"],
+                            "weight_pct": round(p["weight"] * 100.0, 2),
+                            "quantity": p["quantity"],
+                            "avg_price": p["avg_price"],
+                            "current_price": p["current_price"],
+                            "pnl_pct": p["pnl_pct"],
+                            "ppl": p["ppl"],
+                        }
+                        for p in broker_pf["positions"][:15]
+                    ],
+                }
+                if broker_pf["positions"]
+                else None
+            )
 
             def _run() -> dict[str, Any]:
                 poll = get_fresh_or_poll(watchlist, force=req.force_refresh)
@@ -430,10 +551,13 @@ def create_app(
                     }
 
                 route = Router(watchlist).route(question, poll)
+                extra_ctx = dict(route.get("extra_context") or {})
+                if broker_context is not None:
+                    extra_ctx["trading212_portfolio"] = broker_context
                 result = EventAgent().answer_user_question(
                     user_question=question,
                     current_poll=poll,
-                    extra_context=route.get("extra_context"),
+                    extra_context=extra_ctx,
                     lang=req.lang,
                 )
                 return {
@@ -511,6 +635,26 @@ def create_app(
                     return
 
             watchlist = load_watchlist()
+            broker_pf = await repo.get_broker_portfolio("trading212")
+            broker_context = (
+                {
+                    "account": broker_pf["account"],
+                    "positions": [
+                        {
+                            "ticker": p["ticker"],
+                            "weight_pct": round(p["weight"] * 100.0, 2),
+                            "quantity": p["quantity"],
+                            "avg_price": p["avg_price"],
+                            "current_price": p["current_price"],
+                            "pnl_pct": p["pnl_pct"],
+                            "ppl": p["ppl"],
+                        }
+                        for p in broker_pf["positions"][:15]
+                    ],
+                }
+                if broker_pf["positions"]
+                else None
+            )
 
             def _push(event: dict[str, Any]) -> None:
                 loop.call_soon_threadsafe(queue.put_nowait, event)
@@ -537,7 +681,10 @@ def create_app(
                     }
 
                 route = Router(watchlist).route(question, poll)
-                rag_hits = (route.get("extra_context", {}).get("rag_evidence") or {}).get("hits", [])
+                extra_ctx = dict(route.get("extra_context") or {})
+                if broker_context is not None:
+                    extra_ctx["trading212_portfolio"] = broker_context
+                rag_hits = (extra_ctx.get("rag_evidence") or {}).get("hits", [])
                 _push(
                     {
                         "type": "route",
@@ -559,7 +706,7 @@ def create_app(
                 for delta in agent.stream_user_question(
                     user_question=question,
                     current_poll=poll,
-                    extra_context=route.get("extra_context"),
+                    extra_context=extra_ctx,
                     lang=req.lang,
                 ):
                     chunks.append(delta)

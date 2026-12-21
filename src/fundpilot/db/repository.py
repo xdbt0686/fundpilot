@@ -12,6 +12,8 @@ from fundpilot.config import parse_iso_utc, utc_now
 from fundpilot.db.models import (
     AgentRun,
     AlertRecord,
+    BrokerAccountSnapshot,
+    BrokerHolding,
     FocusTicker,
     PriceSnapshot,
     RagDocumentRecord,
@@ -328,3 +330,107 @@ class FundPilotRepository:
             if cleaned:
                 sess.add_all([FocusTicker(ticker=t, created_at=now) for t in cleaned])
         return cleaned
+
+    # ── External Broker Portfolio (Trading 212 Read-Only Sync) ────────────────
+
+    async def save_broker_sync(
+        self,
+        *,
+        broker: str,
+        account: dict[str, Any],
+        positions: list[dict[str, Any]],
+    ) -> int:
+        now = utc_now()
+        async with self.db.session() as sess:
+            sess.add(
+                BrokerAccountSnapshot(
+                    broker=broker,
+                    env=str(account.get("env") or "demo"),
+                    currency=str(account.get("currency") or "GBP"),
+                    free_cash=float(account.get("free") or 0.0),
+                    invested=float(account.get("invested") or 0.0),
+                    total_equity=float(account.get("total") or 0.0),
+                    ppl=float(account.get("ppl") or 0.0),
+                    result=float(account.get("result") or 0.0),
+                    synced_at=now,
+                )
+            )
+            await sess.execute(delete(BrokerHolding).where(BrokerHolding.broker == broker))
+            rows = [
+                BrokerHolding(
+                    broker=broker,
+                    ticker=str(p["ticker"]).upper(),
+                    t212_ticker=str(p.get("t212_ticker") or ""),
+                    name=str(p.get("name") or "")[:200],
+                    isin=str(p.get("isin") or "")[:32],
+                    quantity=float(p.get("quantity") or 0.0),
+                    avg_price=float(p.get("avg_price") or 0.0),
+                    current_price=float(p.get("current_price") or 0.0),
+                    market_value=float(p.get("market_value") or 0.0),
+                    ppl=float(p.get("ppl") or 0.0),
+                    fx_ppl=float(p.get("fx_ppl") or 0.0),
+                    pnl_pct=float(p.get("pnl_pct") or 0.0),
+                    weight=float(p.get("weight") or 0.0),
+                    currency=str(p.get("currency") or "GBP")[:8],
+                    synced_at=now,
+                )
+                for p in positions
+                if p.get("ticker")
+            ]
+            if rows:
+                sess.add_all(rows)
+            return len(rows)
+
+    async def get_broker_portfolio(self, broker: str = "trading212") -> dict[str, Any]:
+        async with self.db.session() as sess:
+            acct = (
+                await sess.execute(
+                    select(BrokerAccountSnapshot)
+                    .where(BrokerAccountSnapshot.broker == broker)
+                    .order_by(desc(BrokerAccountSnapshot.synced_at))
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            holdings = (
+                await sess.execute(
+                    select(BrokerHolding)
+                    .where(BrokerHolding.broker == broker)
+                    .order_by(desc(BrokerHolding.market_value))
+                )
+            ).scalars().all()
+
+        return {
+            "broker": broker,
+            "synced_at": acct.synced_at.isoformat() if acct and acct.synced_at else None,
+            "account": (
+                {
+                    "env": acct.env,
+                    "currency": acct.currency,
+                    "free": acct.free_cash,
+                    "invested": acct.invested,
+                    "total": acct.total_equity,
+                    "ppl": acct.ppl,
+                    "result": acct.result,
+                }
+                if acct
+                else None
+            ),
+            "positions": [
+                {
+                    "ticker": h.ticker,
+                    "t212_ticker": h.t212_ticker,
+                    "name": h.name,
+                    "isin": h.isin,
+                    "quantity": h.quantity,
+                    "avg_price": h.avg_price,
+                    "current_price": h.current_price,
+                    "market_value": h.market_value,
+                    "ppl": h.ppl,
+                    "fx_ppl": h.fx_ppl,
+                    "pnl_pct": h.pnl_pct,
+                    "weight": h.weight,
+                    "currency": h.currency,
+                }
+                for h in holdings
+            ],
+        }

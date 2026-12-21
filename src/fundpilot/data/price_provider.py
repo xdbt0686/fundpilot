@@ -27,6 +27,7 @@ SYMBOL_OVERRIDES: dict[str, str] = {
     "VWRP": "VWRP.L",
     "VWRL": "VWRL.L",
     "EQQQ": "EQQQ.L",
+    "XNAQ": "XNAQ.L",
     "IUSA": "IUSA.L",
     "XDWD": "XDWD.L",
     "IEEM": "IEEM.L",

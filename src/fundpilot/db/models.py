@@ -112,3 +112,44 @@ class FocusTicker(Base):
     ticker: Mapped[str] = mapped_column(String(32), unique=True, index=True)
     note: Mapped[str] = mapped_column(String(200), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now)
+
+
+class BrokerAccountSnapshot(Base):
+    """Latest read-only cash & equity summary synced from an external broker (e.g. Trading 212)."""
+
+    __tablename__ = "broker_account_snapshots"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    broker: Mapped[str] = mapped_column(String(32), index=True)
+    env: Mapped[str] = mapped_column(String(16), default="demo")
+    currency: Mapped[str] = mapped_column(String(8), default="GBP")
+    free_cash: Mapped[float] = mapped_column(Float, default=0.0)
+    invested: Mapped[float] = mapped_column(Float, default=0.0)
+    total_equity: Mapped[float] = mapped_column(Float, default=0.0)
+    ppl: Mapped[float] = mapped_column(Float, default=0.0)
+    result: Mapped[float] = mapped_column(Float, default=0.0)
+    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now, index=True)
+
+
+class BrokerHolding(Base):
+    """Read-only position synced from an external broker with real market weights and PnL."""
+
+    __tablename__ = "broker_holdings"
+    __table_args__ = (Index("ix_broker_holdings_broker_ticker", "broker", "ticker"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    broker: Mapped[str] = mapped_column(String(32), index=True)
+    ticker: Mapped[str] = mapped_column(String(32), index=True)
+    t212_ticker: Mapped[str] = mapped_column(String(48), default="")
+    name: Mapped[str] = mapped_column(String(200), default="")
+    isin: Mapped[str] = mapped_column(String(32), default="")
+    quantity: Mapped[float] = mapped_column(Float, default=0.0)
+    avg_price: Mapped[float] = mapped_column(Float, default=0.0)
+    current_price: Mapped[float] = mapped_column(Float, default=0.0)
+    market_value: Mapped[float] = mapped_column(Float, default=0.0)
+    ppl: Mapped[float] = mapped_column(Float, default=0.0)
+    fx_ppl: Mapped[float] = mapped_column(Float, default=0.0)
+    pnl_pct: Mapped[float] = mapped_column(Float, default=0.0)
+    weight: Mapped[float] = mapped_column(Float, default=0.0)
+    currency: Mapped[str] = mapped_column(String(8), default="GBP")
+    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now)

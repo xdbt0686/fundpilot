@@ -31,6 +31,13 @@
       btn_q2: "差异对比",
       btn_recommend: "智能评分",
       btn_risk_sim: "组合风控",
+      btn_t212: "T212 持仓",
+      t212_title: "Trading 212 真实持仓同步（只读）",
+      t212_sync_now: "立即同步",
+      t212_run_risk: "真实权重 CUDA 风控",
+      t212_syncing: "正在从 Trading 212 只读同步持仓…",
+      t212_sync_done: "T212 持仓同步完成",
+      t212_sync_fail: "T212 同步失败",
       risk_title: "CUDA 蒙特卡洛组合风控 & 相关性热力图",
       risk_running: "正在运行 100,000 路径蒙特卡洛风控模拟…",
       risk_done: "组合风控模拟完成",
@@ -109,6 +116,13 @@
       btn_q2: "Compare ETFs",
       btn_recommend: "Recommend",
       btn_risk_sim: "Risk Sim",
+      btn_t212: "T212 Portfolio",
+      t212_title: "Trading 212 Read-Only Portfolio Sync",
+      t212_sync_now: "Sync Now",
+      t212_run_risk: "Run CUDA Risk (Real Weights)",
+      t212_syncing: "Syncing read-only positions from Trading 212…",
+      t212_sync_done: "T212 portfolio synced",
+      t212_sync_fail: "T212 sync failed",
       risk_title: "CUDA Monte Carlo Risk & Correlation Heatmap",
       risk_running: "Running 100,000-path Monte Carlo simulation…",
       risk_done: "Risk simulation complete",
@@ -195,6 +209,9 @@
     riskModal: $("risk-modal"),
     riskSummary: $("risk-summary"),
     riskContent: $("risk-content"),
+    t212Modal: $("t212-modal"),
+    t212Summary: $("t212-summary"),
+    t212Content: $("t212-content"),
     tableBody: $("table-body"),
     snapshotMeta: $("snapshot-meta"),
     monitorDot: $("monitor-dot"),
@@ -386,7 +403,7 @@
     return n >= 0 ? `rgba(248, 81, 73, ${alpha.toFixed(2)})` : `rgba(56, 139, 253, ${alpha.toFixed(2)})`;
   }
 
-  async function runRiskSimulation() {
+  async function runRiskSimulation(useBrokerWeights = false) {
     setBusy(true);
     setStatus(t("risk_running"));
     el.riskModal.classList.remove("hidden");
@@ -395,13 +412,21 @@
 
     try {
       const focusList = Array.from(state.focusSet);
-      const body = {
-        tickers: focusList.length >= 2 ? focusList : null,
-        period: "1y",
-        n_paths: 100000,
-        horizon_days: 252,
-        backend: "auto",
-      };
+      const body = useBrokerWeights
+        ? {
+            use_broker_weights: true,
+            period: "1y",
+            n_paths: 100000,
+            horizon_days: 252,
+            backend: "auto",
+          }
+        : {
+            tickers: focusList.length >= 2 ? focusList : null,
+            period: "1y",
+            n_paths: 100000,
+            horizon_days: 252,
+            backend: "auto",
+          };
       const data = await apiJson("/api/quant/risk", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -414,6 +439,7 @@
       const assets = data.asset_metrics || {};
 
       el.riskSummary.innerHTML = [
+        `<span>Weights: ${escapeHtml(data.weight_source || "equal")}</span>`,
         `<span>Backend: ${escapeHtml(mc.backend_used)} (${escapeHtml(mc.device_name)})</span>`,
         `<span>Paths: ${mc.n_paths.toLocaleString()} × ${mc.horizon_days}d</span>`,
         `<span>MC Time: ${mc.elapsed_ms}ms</span>`,
@@ -439,13 +465,21 @@
           .map(([k, v]) => `${escapeHtml(k)} ${(Number(v) * 100).toFixed(1)}%`)
           .join(" · ");
 
+      const fmtDelta = (obj) =>
+        Object.entries(obj || {})
+          .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))
+          .map(([k, v]) => `${escapeHtml(k)} ${v >= 0 ? "+" : ""}${(Number(v) * 100).toFixed(1)}%`)
+          .join(" · ");
+
       const efHtml = `
         <div class="obs-row">
           <div class="obs-row-top"><span>Efficient Frontier (50,000 random portfolios)</span><span>${escapeHtml(ef.backend_used)}</span></div>
-          <div class="obs-row-body"><strong>Max Sharpe (${ef.max_sharpe.sharpe_ratio})</strong> — Ret ${ef.max_sharpe.annual_return_pct}% / Vol ${ef.max_sharpe.annual_volatility_pct}%
-  Weights: ${fmtWeights(ef.max_sharpe.weights)}
+          <div class="obs-row-body"><strong>Current (${escapeHtml(data.weight_source || "equal")})</strong>: ${fmtWeights(data.current_weights)}
+<strong>Max Sharpe (${ef.max_sharpe.sharpe_ratio})</strong> — Ret ${ef.max_sharpe.annual_return_pct}% / Vol ${ef.max_sharpe.annual_volatility_pct}%
+  Target: ${fmtWeights(ef.max_sharpe.weights)}
+  Rebalance Δ: ${fmtDelta(data.rebalance_delta_to_max_sharpe)}
 <strong>Min Volatility (${ef.min_volatility.annual_volatility_pct}%)</strong> — Ret ${ef.min_volatility.annual_return_pct}% / Sharpe ${ef.min_volatility.sharpe_ratio}
-  Weights: ${fmtWeights(ef.min_volatility.weights)}</div>
+  Target: ${fmtWeights(ef.min_volatility.weights)}</div>
         </div>`;
 
       const corrHead = `<tr><th>Corr</th>${(corr.tickers || []).map((tk) => `<th>${escapeHtml(tk)}</th>`).join("")}</tr>`;
@@ -485,6 +519,80 @@
     }
   }
 
+  async function loadT212Modal() {
+    el.t212Modal.classList.remove("hidden");
+    el.t212Content.innerHTML = `<div class="obs-row">Loading…</div>`;
+    try {
+      const data = await apiJson("/api/broker/t212/portfolio");
+      const acct = data.account;
+      const positions = data.positions || [];
+
+      el.t212Summary.innerHTML = [
+        `<span>Env: ${escapeHtml(data.env || "demo").toUpperCase()}</span>`,
+        `<span>API Key: ${data.configured ? "Configured ✓" : "Not configured"}</span>`,
+        `<span>Positions: ${positions.length}</span>`,
+        data.synced_at ? `<span>Synced: ${escapeHtml(formatShortTime(data.synced_at))}</span>` : "",
+      ]
+        .filter(Boolean)
+        .join("");
+
+      if (!data.configured && !positions.length) {
+        el.t212Content.innerHTML = `
+          <div class="obs-row">
+            <div class="obs-row-top"><span>Setup Guide (Read-Only)</span><span>.env</span></div>
+            <div class="obs-row-body">1. Copy <strong>F:\\fundpilot\\.env.example</strong> → <strong>F:\\fundpilot\\.env</strong>
+2. In Trading 212 App: Settings → API (Beta) → Generate key (grant <strong>Read-Only</strong>: Account/Portfolio/History; do NOT enable Orders).
+3. Set <strong>TRADING212_ENV=demo</strong> (or <strong>live</strong>), <strong>TRADING212_API_KEY</strong>, and <strong>TRADING212_API_SECRET</strong>, then restart FundPilot and click Sync Now.</div>
+          </div>`;
+        return;
+      }
+
+      const acctHtml = acct
+        ? `<div class="risk-grid">
+            <div class="risk-kpi"><div class="risk-kpi-label">Total Equity (${escapeHtml(acct.currency)})</div><div class="risk-kpi-val">${acct.total}</div></div>
+            <div class="risk-kpi"><div class="risk-kpi-label">Invested</div><div class="risk-kpi-val">${acct.invested}</div></div>
+            <div class="risk-kpi"><div class="risk-kpi-label">Free Cash</div><div class="risk-kpi-val">${acct.free}</div></div>
+            <div class="risk-kpi"><div class="risk-kpi-label">Unrealized P/L</div><div class="risk-kpi-val ${acct.ppl >= 0 ? "pos" : "neg"}">${acct.ppl >= 0 ? "+" : ""}${acct.ppl}</div></div>
+          </div>`
+        : "";
+
+      const posRows = positions
+        .map(
+          (p) =>
+            `<tr><th>${escapeHtml(p.ticker)}</th><td>${escapeHtml(p.t212_ticker)}</td><td>${p.quantity}</td><td>${p.avg_price}</td><td>${p.current_price}</td><td>${p.market_value}</td><td>${(p.weight * 100).toFixed(1)}%</td><td class="${p.ppl >= 0 ? "up" : "down"}">${p.ppl >= 0 ? "+" : ""}${p.ppl} (${p.pnl_pct >= 0 ? "+" : ""}${p.pnl_pct}%)</td></tr>`
+        )
+        .join("");
+
+      el.t212Content.innerHTML =
+        acctHtml +
+        (positions.length
+          ? `<div class="obs-row"><div class="heatmap-wrap"><table class="heatmap-table"><thead><tr><th>Ticker</th><th>T212 ID</th><th>Qty</th><th>Avg</th><th>Price</th><th>Value</th><th>Weight</th><th>P/L</th></tr></thead><tbody>${posRows}</tbody></table></div></div>`
+          : `<div class="obs-row">API Key configured. Click <strong>Sync Now</strong> to pull your Trading 212 positions.</div>`);
+    } catch (err) {
+      el.t212Content.innerHTML = `<div class="obs-row">Error: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  async function syncT212Now() {
+    setBusy(true);
+    setStatus(t("t212_syncing"));
+    try {
+      const data = await apiJson("/api/broker/t212/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sync_watchlist: true, pin_to_focus: true }),
+      });
+      setStatus(`${t("t212_sync_done")}: ${data.saved_positions} positions (${data.env})`);
+      await fetchFocusTickers();
+      await loadT212Modal();
+    } catch (err) {
+      setStatus(`${t("t212_sync_fail")}: ${err.message}`);
+      el.t212Content.innerHTML = `<div class="obs-row">${escapeHtml(t("t212_sync_fail"))}: ${escapeHtml(err.message)}</div>`;
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function ingestRag() {
     setBusy(true);
     setStatus(t("rag_ingesting"));
@@ -514,7 +622,7 @@
   }
 
   function setBusy(busy) {
-    ["btn-ask", "btn-inspect", "btn-refresh", "btn-recommend", "btn-risk-sim", "btn-focus-ask", "btn-rag-ingest", "btn-q1", "btn-q2"].forEach((id) => {
+    ["btn-ask", "btn-inspect", "btn-refresh", "btn-recommend", "btn-risk-sim", "btn-t212", "btn-focus-ask", "btn-rag-ingest", "btn-q1", "btn-q2"].forEach((id) => {
       const btn = $(id);
       if (btn) btn.disabled = busy;
     });
@@ -1125,7 +1233,19 @@
     $("btn-start").addEventListener("click", startMonitor);
     $("btn-stop").addEventListener("click", stopMonitor);
     $("btn-recommend").addEventListener("click", recommendAI);
-    $("btn-risk-sim").addEventListener("click", runRiskSimulation);
+    $("btn-risk-sim").addEventListener("click", () => runRiskSimulation(false));
+    $("btn-t212").addEventListener("click", loadT212Modal);
+    $("btn-t212-sync").addEventListener("click", syncT212Now);
+    $("btn-t212-risk").addEventListener("click", () => {
+      el.t212Modal.classList.add("hidden");
+      runRiskSimulation(true);
+    });
+    $("t212-close").addEventListener("click", () => {
+      el.t212Modal.classList.add("hidden");
+    });
+    el.t212Modal.addEventListener("click", (event) => {
+      if (event.target === el.t212Modal) el.t212Modal.classList.add("hidden");
+    });
     $("risk-close").addEventListener("click", () => {
       el.riskModal.classList.add("hidden");
     });

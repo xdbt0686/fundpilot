@@ -37,9 +37,20 @@ ETFS_FILE: Path = DATA_DIR / "etfs.json"
 WATCHLIST_FILE: Path = DATA_DIR / "watchlist.json"
 LAST_SNAPSHOT_FILE: Path = DATA_DIR / "last_snapshot.json"
 PRICE_CACHE_FILE: Path = DATA_DIR / "price_cache.json"
+T212_INSTRUMENTS_CACHE_FILE: Path = DATA_DIR / "t212_instruments_cache.json"
 MONITOR_STATE_FILE: Path = DATA_DIR / "monitor_state.json"
 MONITOR_SETTINGS_FILE: Path = DATA_DIR / "monitor_settings.json"
 DATABASE_FILE: Path = DATA_DIR / "fundpilot.db"
+
+# Load local .env if present (never overrides explicit process environment variables)
+try:
+    from dotenv import load_dotenv as _load_dotenv
+
+    _env_file = BASE_DIR / ".env"
+    if _env_file.exists():
+        _load_dotenv(_env_file, override=False)
+except ImportError:
+    pass
 
 DEFAULT_WATCHLIST: list[str] = ["VUAG", "CSP1", "SWDA", "HMWS", "VWRP", "VWRL"]
 
@@ -90,6 +101,18 @@ def get_redis_url() -> str | None:
     """Optional Redis connection URL (e.g. redis://localhost:6379/0) for Pub/Sub & cache."""
     raw = os.getenv("FUNDPILOT_REDIS_URL", "").strip()
     return raw or None
+
+
+def get_t212_config() -> dict[str, str]:
+    """Read Trading 212 read-only API configuration from environment / .env."""
+    env = os.getenv("TRADING212_ENV", "demo").strip().lower()
+    if env not in ("demo", "live"):
+        env = "demo"
+    return {
+        "env": env,
+        "api_key": os.getenv("TRADING212_API_KEY", "").strip(),
+        "api_secret": os.getenv("TRADING212_API_SECRET", "").strip(),
+    }
 
 
 # ── Monitor Settings ──────────────────────────────────────────────────────────
@@ -197,6 +220,19 @@ def load_watchlist(path: Path = WATCHLIST_FILE) -> list[str]:
 
     cleaned = list(dict.fromkeys(str(x).upper().strip() for x in items if str(x).strip()))
     return cleaned if cleaned else list(DEFAULT_WATCHLIST)
+
+
+def add_tickers_to_watchlist(new_tickers: list[str], path: Path = WATCHLIST_FILE) -> list[str]:
+    """Append unique uppercase tickers into watchlist.json while preserving categories."""
+    raw = load_json(path, {})
+    current = load_watchlist(path)
+    merged = list(dict.fromkeys(current + [t.upper().strip() for t in new_tickers if t.strip()]))
+    if isinstance(raw, dict):
+        raw["tickers"] = merged
+        save_json(path, raw)
+    else:
+        save_json(path, {"tickers": merged})
+    return merged
 
 
 def load_settings(path: Path = MONITOR_SETTINGS_FILE) -> dict[str, Any]:

@@ -112,6 +112,22 @@
       "notes": "Tracks the 100 largest non-financial NASDAQ-listed companies."
     },
     {
+      "ticker": "XNAQ",
+      "name": "Xtrackers NASDAQ 100 UCITS ETF 1C",
+      "isin": "IE00BMFKG444",
+      "provider": "Xtrackers",
+      "index_tracked": "NASDAQ-100",
+      "region_scope": "United States",
+      "includes_emerging_markets": false,
+      "ter": 0.20,
+      "distribution_policy": "Accumulating",
+      "replication_method": "Physical",
+      "fund_domicile": "Ireland",
+      "fund_size_gbp_m": 1850,
+      "core_role": "US tech / NASDAQ-100 accumulating core",
+      "notes": "Lower-fee accumulating NASDAQ-100 UCITS ETF traded in GBP on LSE (XNAQ.L)."
+    },
+    {
       "ticker": "IUSA",
       "name": "iShares S&P 500 UCITS ETF USD (Dist)",
       "isin": "IE0031442068",

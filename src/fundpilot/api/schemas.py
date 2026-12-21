@@ -45,8 +45,14 @@ class FocusTickersRequest(BaseModel):
 class RiskSimRequest(BaseModel):
     tickers: list[str] | None = None
     weights: list[float] | None = None
+    use_broker_weights: bool = False
     period: str = "1y"
     n_paths: int = Field(default=100_000, ge=1_000, le=500_000)
     horizon_days: int = Field(default=252, ge=5, le=1260)
     backend: Literal["auto", "numpy", "torch_cpu", "torch_cuda"] = "auto"
     precision: Literal["fp32", "fp16"] = "fp32"
+
+
+class Trading212SyncRequest(BaseModel):
+    sync_watchlist: bool = True
+    pin_to_focus: bool = True

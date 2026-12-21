@@ -93,6 +93,7 @@
         <div class="btn-row">
           <button type="button" class="btn btn-primary" id="btn-recommend" data-i18n="btn_recommend">智能评分</button>
           <button type="button" class="btn btn-neutral" id="btn-risk-sim" data-i18n="btn_risk_sim">组合风控</button>
+          <button type="button" class="btn btn-neutral" id="btn-t212" data-i18n="btn_t212">T212 持仓</button>
           <button type="button" class="btn btn-neutral" id="btn-focus-ask" data-i18n="btn_focus_ask">分析重点关注</button>
           <button type="button" class="btn btn-neutral" id="btn-rag-ingest" data-i18n="btn_rag_ingest">更新知识库</button>
         </div>
@@ -193,6 +194,22 @@
       </div>
       <div id="risk-summary" class="obs-summary"></div>
       <div id="risk-content" class="obs-content"></div>
+    </div>
+  </div>
+
+  <!-- Trading 212 Read-Only Portfolio Modal -->
+  <div id="t212-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <span class="panel-title" data-i18n="t212_title">Trading 212 真实持仓同步（只读）</span>
+        <div class="panel-meta">
+          <button type="button" id="btn-t212-sync" class="btn btn-accent btn-xs" data-i18n="t212_sync_now">立即同步</button>
+          <button type="button" id="btn-t212-risk" class="btn btn-primary btn-xs" data-i18n="t212_run_risk">真实权重 CUDA 风控</button>
+          <button type="button" id="t212-close" class="btn btn-neutral btn-xs">✕</button>
+        </div>
+      </div>
+      <div id="t212-summary" class="obs-summary"></div>
+      <div id="t212-content" class="obs-content"></div>
     </div>
   </div>
 
