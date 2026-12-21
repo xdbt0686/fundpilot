@@ -10,13 +10,17 @@ from sqlalchemy import delete, desc, func, select
 
 from fundpilot.config import parse_iso_utc, utc_now
 from fundpilot.db.models import (
+    AgentCheckpoint,
     AgentRun,
+    AgentSpanRecord,
+    AgentThread,
     AlertRecord,
     BrokerAccountSnapshot,
     BrokerHolding,
     FocusTicker,
     PriceSnapshot,
     RagDocumentRecord,
+    RebalancePlanRecord,
 )
 from fundpilot.db.session import DatabaseManager, get_db_manager
 
@@ -434,3 +438,265 @@ class FundPilotRepository:
                 for h in holdings
             ],
         }
+
+    # ── v3.0 Persistent Agent Checkpointer & Span Tracing ─────────────────────
+
+    async def save_agent_checkpoint(self, state_dict: dict[str, Any]) -> int:
+        """Persist thread metadata, latest step checkpoint, and full span waterfall atomically."""
+        thread_id = str(state_dict["thread_id"])
+        now = utc_now()
+        question = str(state_dict.get("question") or "")
+        status = str(state_dict.get("status") or "running")
+        step = int(state_dict.get("step") or 0)
+        pending = state_dict.get("pending_approval")
+        pending_json = json.dumps(pending, ensure_ascii=False) if pending else None
+
+        async with self.db.session() as sess:
+            thread = (
+                await sess.execute(select(AgentThread).where(AgentThread.thread_id == thread_id))
+            ).scalar_one_or_none()
+            if thread is None:
+                thread = AgentThread(
+                    thread_id=thread_id,
+                    title=question[:160],
+                    status=status,
+                    lang=str(state_dict.get("lang") or "zh"),
+                    total_steps=step,
+                    total_prompt_tokens=int(state_dict.get("total_prompt_tokens") or 0),
+                    total_completion_tokens=int(state_dict.get("total_completion_tokens") or 0),
+                    self_corrections=int(state_dict.get("self_corrections") or 0),
+                    final_answer=str(state_dict.get("final_answer") or ""),
+                    pending_approval_json=pending_json,
+                    created_at=now,
+                    updated_at=now,
+                )
+                sess.add(thread)
+            else:
+                thread.status = status
+                thread.total_steps = step
+                thread.total_prompt_tokens = int(state_dict.get("total_prompt_tokens") or 0)
+                thread.total_completion_tokens = int(state_dict.get("total_completion_tokens") or 0)
+                thread.self_corrections = int(state_dict.get("self_corrections") or 0)
+                if state_dict.get("final_answer"):
+                    thread.final_answer = str(state_dict["final_answer"])
+                thread.pending_approval_json = pending_json
+                thread.updated_at = now
+
+            cp = AgentCheckpoint(
+                thread_id=thread_id,
+                step=step,
+                status=status,
+                state_json=json.dumps(state_dict, ensure_ascii=False, default=str),
+                created_at=now,
+            )
+            sess.add(cp)
+
+            spans = state_dict.get("spans") or []
+            if isinstance(spans, list):
+                await sess.execute(
+                    delete(AgentSpanRecord).where(AgentSpanRecord.thread_id == thread_id)
+                )
+                span_rows = [
+                    AgentSpanRecord(
+                        thread_id=thread_id,
+                        span_id=str(sp.get("span_id") or ""),
+                        step=int(sp.get("step") or 0),
+                        kind=str(sp.get("kind") or "reasoning"),
+                        name=str(sp.get("name") or ""),
+                        status=str(sp.get("status") or "ok"),
+                        input_json=json.dumps(sp.get("input_data") or {}, ensure_ascii=False, default=str),
+                        output_json=json.dumps(sp.get("output_summary") or {}, ensure_ascii=False, default=str),
+                        duration_ms=int(sp.get("duration_ms") or 0),
+                        prompt_tokens=int(sp.get("prompt_tokens") or 0),
+                        completion_tokens=int(sp.get("completion_tokens") or 0),
+                        created_at=parse_iso_utc(sp.get("timestamp")) or now,
+                    )
+                    for sp in spans
+                    if isinstance(sp, dict)
+                ]
+                if span_rows:
+                    sess.add_all(span_rows)
+
+            await sess.flush()
+            return cp.id
+
+    async def get_latest_checkpoint(self, thread_id: str) -> dict[str, Any] | None:
+        async with self.db.session() as sess:
+            row = (
+                await sess.execute(
+                    select(AgentCheckpoint)
+                    .where(AgentCheckpoint.thread_id == thread_id)
+                    .order_by(desc(AgentCheckpoint.id))
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+        if row is None:
+            return None
+        return json.loads(row.state_json)
+
+    async def list_agent_threads(self, limit: int = 30) -> list[dict[str, Any]]:
+        async with self.db.session() as sess:
+            rows = (
+                await sess.execute(
+                    select(AgentThread).order_by(desc(AgentThread.updated_at)).limit(limit)
+                )
+            ).scalars().all()
+        return [
+            {
+                "thread_id": r.thread_id,
+                "title": r.title,
+                "status": r.status,
+                "lang": r.lang,
+                "total_steps": r.total_steps,
+                "total_tokens": r.total_prompt_tokens + r.total_completion_tokens,
+                "prompt_tokens": r.total_prompt_tokens,
+                "completion_tokens": r.total_completion_tokens,
+                "self_corrections": r.self_corrections,
+                "final_answer": r.final_answer,
+                "pending_approval": json.loads(r.pending_approval_json)
+                if r.pending_approval_json
+                else None,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+            }
+            for r in rows
+        ]
+
+    async def get_agent_thread_detail(self, thread_id: str) -> dict[str, Any] | None:
+        async with self.db.session() as sess:
+            thread = (
+                await sess.execute(select(AgentThread).where(AgentThread.thread_id == thread_id))
+            ).scalar_one_or_none()
+            if thread is None:
+                return None
+            spans = (
+                await sess.execute(
+                    select(AgentSpanRecord)
+                    .where(AgentSpanRecord.thread_id == thread_id)
+                    .order_by(AgentSpanRecord.id)
+                )
+            ).scalars().all()
+            cp = (
+                await sess.execute(
+                    select(AgentCheckpoint)
+                    .where(AgentCheckpoint.thread_id == thread_id)
+                    .order_by(desc(AgentCheckpoint.id))
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+
+        latest_state = json.loads(cp.state_json) if cp else {}
+        return {
+            "thread_id": thread.thread_id,
+            "title": thread.title,
+            "status": thread.status,
+            "lang": thread.lang,
+            "total_steps": thread.total_steps,
+            "usage": {
+                "prompt_tokens": thread.total_prompt_tokens,
+                "completion_tokens": thread.total_completion_tokens,
+                "total_tokens": thread.total_prompt_tokens + thread.total_completion_tokens,
+            },
+            "self_corrections": thread.self_corrections,
+            "final_answer": thread.final_answer,
+            "pending_approval": json.loads(thread.pending_approval_json)
+            if thread.pending_approval_json
+            else None,
+            "rag_hits": latest_state.get("rag_hits") or [],
+            "messages": [
+                m for m in (latest_state.get("messages") or []) if m.get("role") in ("user", "assistant")
+            ],
+            "spans": [
+                {
+                    "span_id": s.span_id,
+                    "step": s.step,
+                    "kind": s.kind,
+                    "name": s.name,
+                    "status": s.status,
+                    "input_data": json.loads(s.input_json or "{}"),
+                    "output_summary": json.loads(s.output_json or "{}"),
+                    "duration_ms": s.duration_ms,
+                    "prompt_tokens": s.prompt_tokens,
+                    "completion_tokens": s.completion_tokens,
+                    "timestamp": s.created_at.isoformat() if s.created_at else None,
+                }
+                for s in spans
+            ],
+            "created_at": thread.created_at.isoformat() if thread.created_at else None,
+            "updated_at": thread.updated_at.isoformat() if thread.updated_at else None,
+        }
+
+    async def delete_agent_thread(self, thread_id: str) -> bool:
+        async with self.db.session() as sess:
+            existing = (
+                await sess.execute(select(AgentThread).where(AgentThread.thread_id == thread_id))
+            ).scalar_one_or_none()
+            if existing is None:
+                return False
+            await sess.execute(delete(AgentSpanRecord).where(AgentSpanRecord.thread_id == thread_id))
+            await sess.execute(delete(AgentCheckpoint).where(AgentCheckpoint.thread_id == thread_id))
+            await sess.delete(existing)
+        return True
+
+    # ── Approved Rebalance Plans ──────────────────────────────────────────────
+
+    async def save_rebalance_plan(
+        self,
+        *,
+        strategy: str,
+        cash_amount: float,
+        currency: str,
+        orders: list[dict[str, Any]],
+        summary: str = "",
+        thread_id: str | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now()
+        row = RebalancePlanRecord(
+            thread_id=thread_id,
+            strategy=strategy,
+            cash_amount=float(cash_amount),
+            currency=currency[:8],
+            orders_json=json.dumps(orders, ensure_ascii=False),
+            summary=summary,
+            status="approved",
+            created_at=now,
+        )
+        async with self.db.session() as sess:
+            sess.add(row)
+            await sess.flush()
+            plan_id = row.id
+        return {
+            "id": plan_id,
+            "thread_id": thread_id,
+            "strategy": strategy,
+            "cash_amount": float(cash_amount),
+            "currency": currency,
+            "orders": orders,
+            "summary": summary,
+            "status": "approved",
+            "created_at": now.isoformat(),
+        }
+
+    async def list_rebalance_plans(self, limit: int = 20) -> list[dict[str, Any]]:
+        async with self.db.session() as sess:
+            rows = (
+                await sess.execute(
+                    select(RebalancePlanRecord)
+                    .order_by(desc(RebalancePlanRecord.created_at))
+                    .limit(limit)
+                )
+            ).scalars().all()
+        return [
+            {
+                "id": r.id,
+                "thread_id": r.thread_id,
+                "strategy": r.strategy,
+                "cash_amount": r.cash_amount,
+                "currency": r.currency,
+                "orders": json.loads(r.orders_json or "[]"),
+                "summary": r.summary,
+                "status": r.status,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in rows
+        ]

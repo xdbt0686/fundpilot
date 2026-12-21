@@ -19,14 +19,20 @@ from fastapi.staticfiles import StaticFiles
 from fundpilot import __version__
 from fundpilot.agent.event_agent import EventAgent
 from fundpilot.agent.orchestrator import Orchestrator
+from fundpilot.agent.runtime import AgentRuntime
+from fundpilot.agent.state import AgentState
 from fundpilot.analytics.chart import plot_kline
 from fundpilot.api.process_manager import MonitorProcessManager
 from fundpilot.api.schemas import (
+    AgentResumeRequest,
+    AgentRunRequest,
     AskRequest,
+    BacktestRequest,
     ChartRequest,
     FocusTickersRequest,
     InspectRequest,
     RagIngestRequest,
+    RebalancePlanRequest,
     RecommendRequest,
     RiskSimRequest,
     Trading212ConfigRequest,
@@ -54,6 +60,10 @@ from fundpilot.llm.client import ask_llm, stream_llm, strip_meta_commentary
 from fundpilot.llm.prompts import build_recommend_prompt, get_recommend_system
 from fundpilot.ml.router import Router
 from fundpilot.monitor.poller import get_fresh_or_poll, poll_once
+from fundpilot.quant.backtest import (
+    compute_incremental_rebalance_plan,
+    run_historical_backtest,
+)
 from fundpilot.quant.metrics import (
     compute_asset_risk_metrics,
     compute_correlation_matrix,
@@ -101,6 +111,7 @@ def create_app(
     retriever: HybridRetriever | None = None,
     semantic_cache: SemanticCache | None = None,
     event_bus: BaseEventBus | None = None,
+    agent_runtime: AgentRuntime | None = None,
 ) -> FastAPI:
     """Create and configure the FundPilot FastAPI application."""
     manager = process_manager or MonitorProcessManager()
@@ -109,6 +120,13 @@ def create_app(
     bus = event_bus or create_event_bus()
     rag_retriever = retriever
     sem_cache = semantic_cache
+    v3_runtime = agent_runtime
+
+    def _get_runtime() -> AgentRuntime:
+        nonlocal v3_runtime
+        if v3_runtime is None:
+            v3_runtime = AgentRuntime()
+        return v3_runtime
 
     def _get_rag() -> HybridRetriever:
         nonlocal rag_retriever
@@ -948,6 +966,244 @@ def create_app(
             return {"success": False, "error": "Chart file not found"}
         except Exception as exc:
             logger.exception("/api/chart failed")
+            raise HTTPException(500, str(exc)) from exc
+
+    # ── v3.0 Persistent StateGraph Agent, HITL Resume, Backtest & Rebalance ──
+
+    def _build_sync_action_callbacks(loop: asyncio.AbstractEventLoop) -> dict[str, Any]:
+        """Bridge async DB persistence into synchronous approved HITL tool handlers safely."""
+
+        def _set_focus(tickers: list[str]) -> list[str]:
+            return asyncio.run_coroutine_threadsafe(repo.set_focus_tickers(tickers), loop).result(
+                timeout=10
+            )
+
+        def _save_plan(payload: dict[str, Any]) -> dict[str, Any]:
+            return asyncio.run_coroutine_threadsafe(
+                repo.save_rebalance_plan(
+                    strategy=str(payload.get("strategy") or "risk_parity"),
+                    cash_amount=float(payload.get("cash_amount") or 0.0),
+                    currency=str(payload.get("currency") or "GBP"),
+                    orders=list(payload.get("orders") or []),
+                    summary=str(payload.get("summary") or ""),
+                    thread_id=payload.get("thread_id"),
+                ),
+                loop,
+            ).result(timeout=10)
+
+        return {
+            "set_focus_tickers": _set_focus,
+            "save_rebalance_plan": _save_plan,
+        }
+
+    def _build_checkpoint_callback(loop: asyncio.AbstractEventLoop):
+        def _save_cp(state: AgentState) -> None:
+            asyncio.run_coroutine_threadsafe(
+                repo.save_agent_checkpoint(state.to_checkpoint_dict()),
+                loop,
+            ).result(timeout=10)
+
+        return _save_cp
+
+    @application.post("/api/agent/run")
+    async def agent_v3_run(req: AgentRunRequest):
+        """Run the v3.0 autonomous StateGraph Agent with persistent checkpoints & HITL support."""
+        try:
+            loop = asyncio.get_running_loop()
+            watchlist = load_watchlist()
+            poll = await asyncio.to_thread(get_fresh_or_poll, watchlist, req.force_refresh)
+            broker_pf = await repo.get_broker_portfolio("trading212")
+            broker_pos = broker_pf.get("positions") or []
+
+            prior_messages: list[dict[str, Any]] | None = None
+            if req.thread_id:
+                existing_cp = await repo.get_latest_checkpoint(req.thread_id)
+                if existing_cp and isinstance(existing_cp.get("messages"), list):
+                    prior_messages = existing_cp["messages"]
+
+            portfolio_ctx = ""
+            if broker_pos:
+                top_pos = ", ".join(
+                    f"{p['ticker']}({p['weight']*100:.1f}%, {p['market_value']:.0f} {p['currency']})"
+                    for p in broker_pos[:8]
+                )
+                portfolio_ctx = f"Synced Trading 212 holdings: {top_pos}"
+
+            runtime = _get_runtime()
+            result = await asyncio.to_thread(
+                runtime.run,
+                req.question,
+                current_poll=poll,
+                watchlist=watchlist,
+                lang=req.lang,
+                thread_id=req.thread_id,
+                prior_messages=prior_messages,
+                portfolio_context=portfolio_ctx,
+                broker_holdings=broker_pos,
+                action_callbacks=_build_sync_action_callbacks(loop),
+                on_checkpoint=_build_checkpoint_callback(loop),
+            )
+            await repo.record_agent_run(
+                mode="agent_v3",
+                lang=req.lang,
+                question=req.question,
+                final_answer=result.get("final_answer") or f"[{result.get('status')}]",
+                latency_ms=int(result.get("latency_ms") or 0),
+                attempts=int(result.get("steps") or 1),
+                critic_passed=result.get("critic_passed"),
+                plan=result.get("tools_used") or [],
+            )
+            return result
+        except Exception as exc:
+            logger.exception("/api/agent/run failed")
+            raise HTTPException(500, str(exc)) from exc
+
+    @application.post("/api/agent/threads/{thread_id}/resume")
+    async def agent_v3_resume(thread_id: str, req: AgentResumeRequest):
+        """Resume a paused WAITING_APPROVAL agent checkpoint after human approval or rejection."""
+        latest_cp = await repo.get_latest_checkpoint(thread_id)
+        if latest_cp is None:
+            raise HTTPException(404, f"Agent thread '{thread_id}' not found")
+
+        state = AgentState.from_checkpoint_dict(latest_cp)
+        if state.status.value != "waiting_approval":
+            raise HTTPException(
+                400,
+                f"Thread '{thread_id}' is not waiting for approval (status={state.status.value})",
+            )
+
+        try:
+            loop = asyncio.get_running_loop()
+            poll = await asyncio.to_thread(get_fresh_or_poll, state.watchlist, False)
+            broker_pf = await repo.get_broker_portfolio("trading212")
+            runtime = _get_runtime()
+            result = await asyncio.to_thread(
+                runtime.resume,
+                state,
+                decision=req.decision,
+                edited_args=req.edited_args,
+                rejection_reason=req.rejection_reason,
+                current_poll=poll,
+                broker_holdings=broker_pf.get("positions") or [],
+                action_callbacks=_build_sync_action_callbacks(loop),
+                on_checkpoint=_build_checkpoint_callback(loop),
+            )
+            return result
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:
+            logger.exception("/api/agent/threads/%s/resume failed", thread_id)
+            raise HTTPException(500, str(exc)) from exc
+
+    @application.get("/api/agent/threads")
+    async def list_agent_threads(limit: int = Query(default=30, ge=1, le=200)):
+        return {"threads": await repo.list_agent_threads(limit=limit)}
+
+    @application.get("/api/agent/threads/{thread_id}")
+    async def get_agent_thread(thread_id: str):
+        detail = await repo.get_agent_thread_detail(thread_id)
+        if detail is None:
+            raise HTTPException(404, f"Agent thread '{thread_id}' not found")
+        return detail
+
+    @application.delete("/api/agent/threads/{thread_id}")
+    async def delete_agent_thread(thread_id: str):
+        deleted = await repo.delete_agent_thread(thread_id)
+        if not deleted:
+            raise HTTPException(404, f"Agent thread '{thread_id}' not found")
+        return {"ok": True, "thread_id": thread_id}
+
+    @application.get("/api/rebalance/plans")
+    async def list_rebalance_plans(limit: int = Query(default=20, ge=1, le=100)):
+        return {"plans": await repo.list_rebalance_plans(limit=limit)}
+
+    @application.post("/api/quant/backtest")
+    async def quant_backtest(req: BacktestRequest):
+        """Run historical portfolio backtest (CAGR, Sharpe, Sortino, MDD window, DCA & benchmark)."""
+        try:
+            chosen = [t.upper().strip() for t in (req.tickers or load_watchlist()[:6]) if t.strip()][:12]
+            fetch_list = list(chosen)
+            bm = str(req.benchmark or "").upper().strip()
+            if bm and bm not in fetch_list:
+                fetch_list.append(bm)
+
+            def _compute():
+                prices_df = fetch_close_matrix(fetch_list, period=req.period)
+                if prices_df.empty or len(prices_df) < 15:
+                    raise ValueError(f"Insufficient historical data for {chosen}")
+                port_cols = [c for c in chosen if c in prices_df.columns]
+                if not port_cols:
+                    raise ValueError(f"No valid tickers found in history for {chosen}")
+                bm_series = prices_df[bm].rename(bm) if (bm and bm in prices_df.columns) else None
+                aligned_w = (
+                    req.weights if (req.weights and len(req.weights) == len(port_cols)) else None
+                )
+                return run_historical_backtest(
+                    prices_df[port_cols],
+                    weights=aligned_w,
+                    benchmark_series=bm_series,
+                    initial_capital=req.initial_capital,
+                    monthly_dca=req.monthly_dca,
+                    rebalance_freq=req.rebalance_freq,
+                )
+
+            return await asyncio.to_thread(_compute)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:
+            logger.exception("/api/quant/backtest failed")
+            raise HTTPException(500, str(exc)) from exc
+
+    @application.post("/api/quant/rebalance")
+    async def quant_rebalance(req: RebalancePlanRequest):
+        """Compute buy-only tax-efficient incremental cash allocation plan."""
+        try:
+            tickers: list[str]
+            current_values: list[float]
+            currency = req.currency
+
+            if req.tickers:
+                tickers = [t.upper().strip() for t in req.tickers if t.strip()][:12]
+                current_values = (
+                    [float(v) for v in req.current_values]
+                    if (req.current_values and len(req.current_values) == len(tickers))
+                    else [0.0 for _ in tickers]
+                )
+            elif req.use_broker_holdings:
+                broker_pf = await repo.get_broker_portfolio("trading212")
+                pos = [p for p in broker_pf["positions"] if p.get("ticker")][:12]
+                if not pos:
+                    raise ValueError("No synced Trading 212 holdings found; pass explicit tickers or sync first.")
+                tickers = [str(p["ticker"]).upper() for p in pos]
+                current_values = [float(p.get("market_value") or 0.0) for p in pos]
+                if pos[0].get("currency"):
+                    currency = str(pos[0]["currency"])
+            else:
+                tickers = load_watchlist()[:6]
+                current_values = [0.0 for _ in tickers]
+
+            def _compute():
+                cov_daily = None
+                if req.strategy == "risk_parity" and len(tickers) >= 2:
+                    prices_df = fetch_close_matrix(tickers, period=req.period)
+                    if not prices_df.empty and len(prices_df) >= 15 and all(t in prices_df.columns for t in tickers):
+                        log_ret = compute_log_returns(prices_df[tickers])
+                        cov_daily = shrink_covariance(log_ret.to_numpy(dtype=float))
+                return compute_incremental_rebalance_plan(
+                    tickers,
+                    current_values,
+                    new_cash=req.new_cash,
+                    strategy=req.strategy,
+                    target_weights=req.target_weights,
+                    cov_daily=cov_daily,
+                    currency=currency,
+                )
+
+            return await asyncio.to_thread(_compute)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:
+            logger.exception("/api/quant/rebalance failed")
             raise HTTPException(500, str(exc)) from exc
 
     # ── Monitor Subprocess Control ────────────────────────────────────────────

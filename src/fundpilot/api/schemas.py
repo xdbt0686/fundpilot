@@ -63,3 +63,37 @@ class Trading212ConfigRequest(BaseModel):
     env: Literal["demo", "live"] = "demo"
     api_key: str = Field(..., min_length=1)
     api_secret: str = ""
+
+
+class AgentRunRequest(BaseModel):
+    question: str = Field(..., min_length=1)
+    lang: Language = "zh"
+    thread_id: str | None = None
+    force_refresh: bool = False
+
+
+class AgentResumeRequest(BaseModel):
+    decision: Literal["approve", "reject"]
+    edited_args: dict[str, object] | None = None
+    rejection_reason: str = ""
+
+
+class BacktestRequest(BaseModel):
+    tickers: list[str] | None = None
+    weights: list[float] | None = None
+    period: Literal["6mo", "1y", "2y", "3y", "5y"] = "2y"
+    initial_capital: float = Field(default=10_000.0, gt=0.0, le=10_000_000.0)
+    monthly_dca: float = Field(default=0.0, ge=0.0, le=500_000.0)
+    rebalance_freq: Literal["none", "monthly", "quarterly"] = "quarterly"
+    benchmark: str | None = "VUAG"
+
+
+class RebalancePlanRequest(BaseModel):
+    tickers: list[str] | None = None
+    current_values: list[float] | None = None
+    use_broker_holdings: bool = True
+    new_cash: float = Field(default=500.0, gt=0.0, le=1_000_000.0)
+    strategy: Literal["equal", "risk_parity", "target_weights"] = "risk_parity"
+    target_weights: list[float] | None = None
+    period: Literal["6mo", "1y", "2y"] = "1y"
+    currency: str = Field(default="GBP", max_length=8)

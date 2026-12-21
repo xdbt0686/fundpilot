@@ -153,3 +153,74 @@ class BrokerHolding(Base):
     weight: Mapped[float] = mapped_column(Float, default=0.0)
     currency: Mapped[str] = mapped_column(String(8), default="GBP")
     synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now)
+
+
+class AgentThread(Base):
+    """Persistent v3.0 autonomous agent conversation/execution thread."""
+
+    __tablename__ = "agent_threads"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    thread_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    title: Mapped[str] = mapped_column(String(200), default="")
+    status: Mapped[str] = mapped_column(String(24), default="running", index=True)
+    lang: Mapped[str] = mapped_column(String(8), default="zh")
+    total_steps: Mapped[int] = mapped_column(Integer, default=0)
+    total_prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    total_completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    self_corrections: Mapped[int] = mapped_column(Integer, default=0)
+    final_answer: Mapped[str] = mapped_column(Text, default="")
+    pending_approval_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now, index=True)
+
+
+class AgentCheckpoint(Base):
+    """Step-level serialized AgentState snapshot for durable pause/resume (HITL)."""
+
+    __tablename__ = "agent_checkpoints"
+    __table_args__ = (Index("ix_agent_checkpoints_thread_step", "thread_id", "step"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    thread_id: Mapped[str] = mapped_column(String(64), index=True)
+    step: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(24), default="running")
+    state_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now)
+
+
+class AgentSpanRecord(Base):
+    """Observable span record (reasoning, tool_call, critic, approval_gate) for waterfall tracing."""
+
+    __tablename__ = "agent_spans"
+    __table_args__ = (Index("ix_agent_spans_thread_step", "thread_id", "step"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    thread_id: Mapped[str] = mapped_column(String(64), index=True)
+    span_id: Mapped[str] = mapped_column(String(64), index=True)
+    step: Mapped[int] = mapped_column(Integer, default=0)
+    kind: Mapped[str] = mapped_column(String(32), default="reasoning")
+    name: Mapped[str] = mapped_column(String(64), default="")
+    status: Mapped[str] = mapped_column(String(24), default="ok")
+    input_json: Mapped[str] = mapped_column(Text, default="{}")
+    output_json: Mapped[str] = mapped_column(Text, default="{}")
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now)
+
+
+class RebalancePlanRecord(Base):
+    """Human-approved incremental buy-only rebalance plan (advisory checklist, never auto-trades)."""
+
+    __tablename__ = "rebalance_plans"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    thread_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    strategy: Mapped[str] = mapped_column(String(32), default="risk_parity")
+    cash_amount: Mapped[float] = mapped_column(Float, default=0.0)
+    currency: Mapped[str] = mapped_column(String(8), default="GBP")
+    orders_json: Mapped[str] = mapped_column(Text, default="[]")
+    summary: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(24), default="approved")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now, index=True)

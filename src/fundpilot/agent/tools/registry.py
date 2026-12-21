@@ -34,6 +34,7 @@ class ToolContext:
     lang: str = "zh"
     broker_holdings: list[dict[str, Any]] | None = None
     thread_id: str | None = None
+    action_callbacks: dict[str, Callable[..., Any]] = field(default_factory=dict)
 
 
 class ToolExecutionResult(BaseModel):

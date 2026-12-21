@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from fundpilot.db.models import (
+    AgentCheckpoint,
     AgentRun,
+    AgentSpanRecord,
+    AgentThread,
     AlertRecord,
     Base,
     BrokerAccountSnapshot,
@@ -12,12 +15,16 @@ from fundpilot.db.models import (
     PortfolioHolding,
     PriceSnapshot,
     RagDocumentRecord,
+    RebalancePlanRecord,
 )
 from fundpilot.db.repository import FundPilotRepository
 from fundpilot.db.session import DatabaseManager, get_db_manager
 
 __all__ = [
+    "AgentCheckpoint",
     "AgentRun",
+    "AgentSpanRecord",
+    "AgentThread",
     "AlertRecord",
     "Base",
     "BrokerAccountSnapshot",
@@ -28,5 +35,6 @@ __all__ = [
     "PortfolioHolding",
     "PriceSnapshot",
     "RagDocumentRecord",
+    "RebalancePlanRecord",
     "get_db_manager",
 ]

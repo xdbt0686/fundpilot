@@ -173,6 +173,7 @@ class AgentRuntime:
         memory_context: str = "",
         portfolio_context: str = "",
         broker_holdings: list[dict[str, Any]] | None = None,
+        action_callbacks: dict[str, Callable[..., Any]] | None = None,
         on_event: EventCallback | None = None,
         on_checkpoint: CheckpointCallback | None = None,
     ) -> dict[str, Any]:
@@ -209,6 +210,7 @@ class AgentRuntime:
             lang=lang,
             broker_holdings=broker_holdings,
             thread_id=state.thread_id,
+            action_callbacks=dict(action_callbacks or {}),
         )
         return self._drive_graph(
             state,
@@ -226,6 +228,7 @@ class AgentRuntime:
         rejection_reason: str = "",
         current_poll: dict[str, Any] | None = None,
         broker_holdings: list[dict[str, Any]] | None = None,
+        action_callbacks: dict[str, Callable[..., Any]] | None = None,
         on_event: EventCallback | None = None,
         on_checkpoint: CheckpointCallback | None = None,
     ) -> dict[str, Any]:
@@ -244,6 +247,7 @@ class AgentRuntime:
             lang=state.lang,
             broker_holdings=broker_holdings,
             thread_id=state.thread_id,
+            action_callbacks=dict(action_callbacks or {}),
         )
 
         state.pending_approval = None

@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from fundpilot.quant.backtest import (
+    compute_incremental_rebalance_plan,
+    compute_risk_parity_weights,
+    run_historical_backtest,
+)
 from fundpilot.quant.metrics import (
     compute_asset_risk_metrics,
     compute_correlation_matrix,
@@ -28,11 +33,14 @@ __all__ = [
     "MonteCarloResult",
     "compute_asset_risk_metrics",
     "compute_correlation_matrix",
+    "compute_incremental_rebalance_plan",
     "compute_log_returns",
     "compute_risk_contributions",
+    "compute_risk_parity_weights",
     "fetch_close_matrix",
     "fit_garch_t_params",
     "profile_cuda_monte_carlo",
+    "run_historical_backtest",
     "run_stress_tests",
     "shrink_covariance",
     "simulate_efficient_frontier",
