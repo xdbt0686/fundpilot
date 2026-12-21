@@ -115,6 +115,57 @@ def get_t212_config() -> dict[str, str]:
     }
 
 
+def save_t212_config(
+    *,
+    env: str,
+    api_key: str,
+    api_secret: str = "",
+    env_path: Path | None = None,
+) -> dict[str, Any]:
+    """Persist Trading 212 credentials to local gitignored .env and hot-reload os.environ."""
+    resolved_env = env.strip().lower()
+    if resolved_env not in ("demo", "live"):
+        resolved_env = "demo"
+    clean_key = api_key.strip()
+    clean_secret = api_secret.strip()
+
+    target = env_path or (BASE_DIR / ".env")
+    existing_lines = target.read_text(encoding="utf-8").splitlines() if target.exists() else []
+    updates = {
+        "TRADING212_ENV": resolved_env,
+        "TRADING212_API_KEY": clean_key,
+        "TRADING212_API_SECRET": clean_secret,
+    }
+    seen: set[str] = set()
+    new_lines: list[str] = []
+    for line in existing_lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k = stripped.split("=", 1)[0].strip()
+            if k in updates:
+                new_lines.append(f"{k}={updates[k]}")
+                seen.add(k)
+                continue
+        new_lines.append(line)
+
+    for k, v in updates.items():
+        if k not in seen:
+            new_lines.append(f"{k}={v}")
+
+    target.write_text("\n".join(new_lines).rstrip() + "\n", encoding="utf-8")
+
+    # Hot-apply to current process so no server restart is needed
+    os.environ["TRADING212_ENV"] = resolved_env
+    os.environ["TRADING212_API_KEY"] = clean_key
+    os.environ["TRADING212_API_SECRET"] = clean_secret
+
+    return {
+        "configured": bool(clean_key),
+        "has_secret": bool(clean_secret),
+        "env": resolved_env,
+    }
+
+
 # ── Monitor Settings ──────────────────────────────────────────────────────────
 
 class MonitorSettings(BaseModel):

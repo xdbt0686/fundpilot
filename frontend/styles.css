@@ -308,6 +308,29 @@ html, body {
 }
 .heatmap-table th { background: var(--surface2); color: var(--text-heading); }
 
+.t212-config-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 16px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  align-items: center;
+}
+.t212-input {
+  flex: 1 1 160px;
+  padding: 5px 8px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+  background: var(--surface2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  outline: none;
+}
+.t212-input:focus { border-color: var(--accent); }
+.t212-select { flex: 0 0 150px; }
+
 .ai-dot {
   width: 7px;
   height: 7px;

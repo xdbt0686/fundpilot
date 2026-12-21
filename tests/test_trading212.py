@@ -124,3 +124,21 @@ def test_t212_sync_api_and_real_weight_cuda_risk():
         assert body["current_weights"]["VUAG"] == 0.6
         assert body["current_weights"]["XNAQ"] == 0.4
         assert "rebalance_delta_to_max_sharpe" in body
+
+
+def test_save_t212_config_persists_without_echoing_secrets(tmp_path):
+    from fundpilot.config import save_t212_config
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("OLLAMA_MODEL=qwen2.5:7b\n", encoding="utf-8")
+
+    res = save_t212_config(env="live", api_key="k123", api_secret="s456", env_path=env_file)
+    assert res == {"configured": True, "has_secret": True, "env": "live"}
+    assert "k123" not in str(res)
+    assert "s456" not in str(res)
+
+    text = env_file.read_text(encoding="utf-8")
+    assert "OLLAMA_MODEL=qwen2.5:7b" in text
+    assert "TRADING212_ENV=live" in text
+    assert "TRADING212_API_KEY=k123" in text
+    assert "TRADING212_API_SECRET=s456" in text

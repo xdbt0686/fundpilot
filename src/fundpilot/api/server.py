@@ -29,6 +29,7 @@ from fundpilot.api.schemas import (
     RagIngestRequest,
     RecommendRequest,
     RiskSimRequest,
+    Trading212ConfigRequest,
     Trading212SyncRequest,
 )
 from fundpilot.config import (
@@ -41,6 +42,7 @@ from fundpilot.config import (
     load_json,
     load_settings,
     load_watchlist,
+    save_t212_config,
     utc_now_iso,
 )
 from fundpilot.data.price_provider import fetch_ohlcv_bars
@@ -198,6 +200,16 @@ def create_app(
             "env": cfg["env"],
             **data,
         }
+
+    @application.post("/api/broker/t212/config")
+    async def t212_save_config(req: Trading212ConfigRequest):
+        """Save read-only T212 credentials to local .env and hot-reload (never echoes secrets)."""
+        saved = save_t212_config(
+            env=req.env,
+            api_key=req.api_key,
+            api_secret=req.api_secret,
+        )
+        return {"ok": True, **saved}
 
     @application.post("/api/broker/t212/sync")
     async def t212_sync(req: Trading212SyncRequest):

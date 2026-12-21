@@ -56,3 +56,9 @@ class RiskSimRequest(BaseModel):
 class Trading212SyncRequest(BaseModel):
     sync_watchlist: bool = True
     pin_to_focus: bool = True
+
+
+class Trading212ConfigRequest(BaseModel):
+    env: Literal["demo", "live"] = "demo"
+    api_key: str = Field(..., min_length=1)
+    api_secret: str = ""

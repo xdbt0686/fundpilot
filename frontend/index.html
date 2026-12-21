@@ -209,6 +209,15 @@
         </div>
       </div>
       <div id="t212-summary" class="obs-summary"></div>
+      <div class="t212-config-bar">
+        <select id="t212-env" class="t212-input t212-select">
+          <option value="demo">Demo (Practice)</option>
+          <option value="live">Live (Read-Only)</option>
+        </select>
+        <input type="password" id="t212-key" class="t212-input" placeholder="Trading 212 API Key" autocomplete="off" />
+        <input type="password" id="t212-secret" class="t212-input" placeholder="API Secret" autocomplete="off" />
+        <button type="button" id="btn-t212-save" class="btn btn-success btn-xs" data-i18n="t212_save_sync">保存并同步</button>
+      </div>
       <div id="t212-content" class="obs-content"></div>
     </div>
   </div>

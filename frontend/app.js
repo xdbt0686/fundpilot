@@ -34,6 +34,7 @@
       btn_t212: "T212 持仓",
       t212_title: "Trading 212 真实持仓同步（只读）",
       t212_sync_now: "立即同步",
+      t212_save_sync: "保存并同步",
       t212_run_risk: "真实权重 CUDA 风控",
       t212_syncing: "正在从 Trading 212 只读同步持仓…",
       t212_sync_done: "T212 持仓同步完成",
@@ -119,6 +120,7 @@
       btn_t212: "T212 Portfolio",
       t212_title: "Trading 212 Read-Only Portfolio Sync",
       t212_sync_now: "Sync Now",
+      t212_save_sync: "Save & Sync",
       t212_run_risk: "Run CUDA Risk (Real Weights)",
       t212_syncing: "Syncing read-only positions from Trading 212…",
       t212_sync_done: "T212 portfolio synced",
@@ -526,6 +528,8 @@
       const data = await apiJson("/api/broker/t212/portfolio");
       const acct = data.account;
       const positions = data.positions || [];
+      const envSel = $("t212-env");
+      if (envSel && data.env) envSel.value = data.env;
 
       el.t212Summary.innerHTML = [
         `<span>Env: ${escapeHtml(data.env || "demo").toUpperCase()}</span>`,
@@ -570,6 +574,32 @@
           : `<div class="obs-row">API Key configured. Click <strong>Sync Now</strong> to pull your Trading 212 positions.</div>`);
     } catch (err) {
       el.t212Content.innerHTML = `<div class="obs-row">Error: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  async function saveAndSyncT212() {
+    const env = $("t212-env").value || "demo";
+    const apiKey = $("t212-key").value.trim();
+    const apiSecret = $("t212-secret").value.trim();
+    if (!apiKey) {
+      setStatus("Please paste your Trading 212 API Key first");
+      return;
+    }
+    setBusy(true);
+    try {
+      await apiJson("/api/broker/t212/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ env, api_key: apiKey, api_secret: apiSecret }),
+      });
+      // Clear password inputs immediately after saving to local .env
+      $("t212-key").value = "";
+      $("t212-secret").value = "";
+      await syncT212Now();
+    } catch (err) {
+      setStatus(`${t("t212_sync_fail")}: ${err.message}`);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -1235,6 +1265,7 @@
     $("btn-recommend").addEventListener("click", recommendAI);
     $("btn-risk-sim").addEventListener("click", () => runRiskSimulation(false));
     $("btn-t212").addEventListener("click", loadT212Modal);
+    $("btn-t212-save").addEventListener("click", saveAndSyncT212);
     $("btn-t212-sync").addEventListener("click", syncT212Now);
     $("btn-t212-risk").addEventListener("click", () => {
       el.t212Modal.classList.add("hidden");
