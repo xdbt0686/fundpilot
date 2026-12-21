@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from fundpilot.db.models import (
     AgentCheckpoint,
+    AgentMemoryRecord,
     AgentRun,
     AgentSpanRecord,
     AgentThread,
@@ -22,6 +23,7 @@ from fundpilot.db.session import DatabaseManager, get_db_manager
 
 __all__ = [
     "AgentCheckpoint",
+    "AgentMemoryRecord",
     "AgentRun",
     "AgentSpanRecord",
     "AgentThread",

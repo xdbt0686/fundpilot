@@ -78,6 +78,13 @@ class AgentResumeRequest(BaseModel):
     rejection_reason: str = ""
 
 
+class AgentMemoryCreateRequest(BaseModel):
+    memory_key: str = Field(..., min_length=1, max_length=96)
+    category: Literal["profile", "constraint", "preference", "decision"] = "preference"
+    content: str = Field(..., min_length=2, max_length=500)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+
+
 class BacktestRequest(BaseModel):
     tickers: list[str] | None = None
     weights: list[float] | None = None

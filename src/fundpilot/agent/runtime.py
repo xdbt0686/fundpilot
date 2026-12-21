@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Literal
 
 from fundpilot.agent.critic import Critic, CriticVerdict, rule_based_check
+from fundpilot.agent.memory import compress_thread_messages
 from fundpilot.agent.state import AgentSpan, AgentState, AgentStatus, PendingApproval
 from fundpilot.agent.tools import (
     ToolContext,
@@ -189,9 +190,7 @@ class AgentRuntime:
         )
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         if prior_messages:
-            for m in prior_messages:
-                if m.get("role") != "system":
-                    messages.append(dict(m))
+            messages.extend(compress_thread_messages(prior_messages))
         messages.append({"role": "user", "content": question})
 
         state = AgentState(

@@ -224,3 +224,19 @@ class RebalancePlanRecord(Base):
     summary: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String(24), default="approved")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now, index=True)
+
+
+class AgentMemoryRecord(Base):
+    """Long-term user investment profile, preference, constraint, or decision memory."""
+
+    __tablename__ = "agent_memories"
+    __table_args__ = (Index("ix_agent_memories_category_updated", "category", "updated_at"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    memory_key: Mapped[str] = mapped_column(String(96), unique=True, index=True)
+    category: Mapped[str] = mapped_column(String(32), default="preference", index=True)
+    content: Mapped[str] = mapped_column(Text, default="")
+    source_thread_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    confidence: Mapped[float] = mapped_column(Float, default=1.0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now, index=True)

@@ -11,6 +11,7 @@ from sqlalchemy import delete, desc, func, select
 from fundpilot.config import parse_iso_utc, utc_now
 from fundpilot.db.models import (
     AgentCheckpoint,
+    AgentMemoryRecord,
     AgentRun,
     AgentSpanRecord,
     AgentThread,
@@ -700,3 +701,92 @@ class FundPilotRepository:
             }
             for r in rows
         ]
+
+    # ── Long-Term User Profile & Episodic Memory ──────────────────────────────
+
+    async def upsert_agent_memory(
+        self,
+        *,
+        memory_key: str,
+        category: str,
+        content: str,
+        source_thread_id: str | None = None,
+        confidence: float = 1.0,
+    ) -> dict[str, Any]:
+        norm_key = memory_key.strip().lower()[:96]
+        now = utc_now()
+        async with self.db.session() as sess:
+            existing = (
+                await sess.execute(
+                    select(AgentMemoryRecord).where(AgentMemoryRecord.memory_key == norm_key)
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                row = AgentMemoryRecord(
+                    memory_key=norm_key,
+                    category=category[:32],
+                    content=content.strip(),
+                    source_thread_id=source_thread_id,
+                    confidence=float(confidence),
+                    created_at=now,
+                    updated_at=now,
+                )
+                sess.add(row)
+                await sess.flush()
+                rec = row
+            else:
+                existing.category = category[:32]
+                existing.content = content.strip()
+                if source_thread_id:
+                    existing.source_thread_id = source_thread_id
+                existing.confidence = float(confidence)
+                existing.updated_at = now
+                await sess.flush()
+                rec = existing
+            return {
+                "id": rec.id,
+                "memory_key": rec.memory_key,
+                "category": rec.category,
+                "content": rec.content,
+                "source_thread_id": rec.source_thread_id,
+                "confidence": rec.confidence,
+                "created_at": rec.created_at.isoformat() if rec.created_at else None,
+                "updated_at": rec.updated_at.isoformat() if rec.updated_at else None,
+            }
+
+    async def list_agent_memories(
+        self,
+        *,
+        category: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        async with self.db.session() as sess:
+            stmt = select(AgentMemoryRecord).order_by(desc(AgentMemoryRecord.updated_at)).limit(limit)
+            if category:
+                stmt = stmt.where(AgentMemoryRecord.category == category.strip().lower())
+            rows = (await sess.execute(stmt)).scalars().all()
+        return [
+            {
+                "id": r.id,
+                "memory_key": r.memory_key,
+                "category": r.category,
+                "content": r.content,
+                "source_thread_id": r.source_thread_id,
+                "confidence": r.confidence,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+            }
+            for r in rows
+        ]
+
+    async def delete_agent_memory(self, memory_id: int) -> bool:
+        async with self.db.session() as sess:
+            row = (
+                await sess.execute(
+                    select(AgentMemoryRecord).where(AgentMemoryRecord.id == int(memory_id))
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                return False
+            await sess.delete(row)
+        return True

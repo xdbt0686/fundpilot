@@ -18,12 +18,18 @@ from fastapi.staticfiles import StaticFiles
 
 from fundpilot import __version__
 from fundpilot.agent.event_agent import EventAgent
+from fundpilot.agent.memory import (
+    extract_user_memories,
+    format_memory_context,
+    rank_relevant_memories,
+)
 from fundpilot.agent.orchestrator import Orchestrator
 from fundpilot.agent.runtime import AgentRuntime
 from fundpilot.agent.state import AgentState
 from fundpilot.analytics.chart import plot_kline
 from fundpilot.api.process_manager import MonitorProcessManager
 from fundpilot.api.schemas import (
+    AgentMemoryCreateRequest,
     AgentResumeRequest,
     AgentRunRequest,
     AskRequest,
@@ -1029,6 +1035,29 @@ def create_app(
                 )
                 portfolio_ctx = f"Synced Trading 212 holdings: {top_pos}"
 
+            # Auto-extract & persist high-signal long-term user constraints from this turn
+            extracted_mems = extract_user_memories(req.question)
+            saved_mems: list[dict[str, Any]] = []
+            for mem in extracted_mems:
+                saved_mems.append(
+                    await repo.upsert_agent_memory(
+                        memory_key=mem.memory_key,
+                        category=mem.category,
+                        content=mem.content,
+                        source_thread_id=req.thread_id,
+                        confidence=mem.confidence,
+                    )
+                )
+
+            all_memories = await repo.list_agent_memories(limit=100)
+            recalled_mems = rank_relevant_memories(
+                req.question,
+                all_memories,
+                embedder=_get_rag().embedder,
+                top_k=6,
+            )
+            memory_ctx = format_memory_context(recalled_mems)
+
             runtime = _get_runtime()
             result = await asyncio.to_thread(
                 runtime.run,
@@ -1038,11 +1067,14 @@ def create_app(
                 lang=req.lang,
                 thread_id=req.thread_id,
                 prior_messages=prior_messages,
+                memory_context=memory_ctx,
                 portfolio_context=portfolio_ctx,
                 broker_holdings=broker_pos,
                 action_callbacks=_build_sync_action_callbacks(loop),
                 on_checkpoint=_build_checkpoint_callback(loop),
             )
+            result["recalled_memories"] = recalled_mems
+            result["saved_memories"] = saved_mems
             await repo.record_agent_run(
                 mode="agent_v3",
                 lang=req.lang,
@@ -1116,6 +1148,30 @@ def create_app(
     @application.get("/api/rebalance/plans")
     async def list_rebalance_plans(limit: int = Query(default=20, ge=1, le=100)):
         return {"plans": await repo.list_rebalance_plans(limit=limit)}
+
+    @application.get("/api/agent/memories")
+    async def list_agent_memories(
+        category: str | None = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+    ):
+        return {"memories": await repo.list_agent_memories(category=category, limit=limit)}
+
+    @application.post("/api/agent/memories")
+    async def upsert_agent_memory(req: AgentMemoryCreateRequest):
+        saved = await repo.upsert_agent_memory(
+            memory_key=req.memory_key,
+            category=req.category,
+            content=req.content,
+            confidence=req.confidence,
+        )
+        return {"ok": True, "memory": saved}
+
+    @application.delete("/api/agent/memories/{memory_id}")
+    async def delete_agent_memory(memory_id: int):
+        deleted = await repo.delete_agent_memory(memory_id)
+        if not deleted:
+            raise HTTPException(404, f"Memory {memory_id} not found")
+        return {"ok": True, "id": memory_id}
 
     @application.post("/api/quant/backtest")
     async def quant_backtest(req: BacktestRequest):
