@@ -10,7 +10,14 @@
       frame_chart: "K 线图",
       frame_data: "实时数据",
       mode_fast: "快速路由",
-      mode_agent: "三层 Agent",
+      mode_agent: "DAG v2",
+      mode_v3: "自主 Agent v3",
+      btn_new_thread: "新会话",
+      btn_memories: "记忆",
+      mem_title: "Agent 长期记忆管理",
+      mem_add: "添加",
+      hitl_approve: "批准并继续执行",
+      hitl_reject: "拒绝动作",
       ai_status_ready: "就绪",
       ai_initial: "FundPilot 已就绪。\n\n这里会显示主动问答结果（支持快速路由与三层 Agent）或巡检分析。",
       monitor_label: "监控",
@@ -96,7 +103,14 @@
       frame_chart: "K-Line Chart",
       frame_data: "Live Data",
       mode_fast: "Fast Router",
-      mode_agent: "3-Layer Agent",
+      mode_agent: "DAG v2",
+      mode_v3: "Autonomous v3",
+      btn_new_thread: "New",
+      btn_memories: "Memory",
+      mem_title: "Agent Long-Term Memory",
+      mem_add: "Add",
+      hitl_approve: "Approve & Execute",
+      hitl_reject: "Reject",
       ai_status_ready: "Ready",
       ai_initial: "FundPilot is ready.\n\nAI responses (Fast Router or 3-Layer Agent) and inspection results will appear here.",
       monitor_label: "Monitor",
@@ -180,7 +194,9 @@
   /* ── App State ───────────────────────────────────────────────────────── */
   const state = {
     lang: "zh",
-    askMode: "fast",
+    askMode: "agent_v3",
+    activeThreadId: null,
+    pendingApproval: null,
     aiHasContent: false,
     selectedTicker: null,
     currentPeriod: "3mo",
@@ -201,6 +217,16 @@
     aiStatus: $("ai-status"),
     aiBadge: $("ai-badge"),
     agentTrace: $("agent-trace"),
+    threadSelect: $("thread-select"),
+    hitlCard: $("hitl-card"),
+    hitlToolBadge: $("hitl-tool-badge"),
+    hitlReason: $("hitl-reason"),
+    hitlArgs: $("hitl-args"),
+    spanWaterfall: $("span-waterfall"),
+    spanWaterfallSummary: $("span-waterfall-summary"),
+    spanWaterfallList: $("span-waterfall-list"),
+    memoryModal: $("memory-modal"),
+    memoryContent: $("memory-content"),
     ragSources: $("rag-sources"),
     ragSourcesSummary: $("rag-sources-summary"),
     ragSourcesList: $("rag-sources-list"),
@@ -268,6 +294,194 @@
     el.agentTrace.classList.add("hidden");
     el.ragSourcesList.innerHTML = "";
     el.ragSources.classList.add("hidden");
+    el.spanWaterfallList.innerHTML = "";
+    el.spanWaterfall.classList.add("hidden");
+    hideHitlCard();
+  }
+
+  function showHitlCard(approval) {
+    if (!approval) {
+      hideHitlCard();
+      return;
+    }
+    state.pendingApproval = approval;
+    el.hitlToolBadge.textContent = approval.tool_name || "action";
+    el.hitlReason.textContent = approval.reason || "State-mutating action requires explicit human approval.";
+    el.hitlArgs.value = JSON.stringify(approval.arguments || {}, null, 2);
+    el.hitlCard.classList.remove("hidden");
+  }
+
+  function hideHitlCard() {
+    state.pendingApproval = null;
+    if (el.hitlCard) el.hitlCard.classList.add("hidden");
+  }
+
+  function renderSpanWaterfall(spans, usage) {
+    if (!Array.isArray(spans) || !spans.length) {
+      el.spanWaterfall.classList.add("hidden");
+      return;
+    }
+    el.spanWaterfall.classList.remove("hidden");
+    const totalTok = usage && usage.total_tokens ? ` · ${usage.total_tokens} tok` : "";
+    el.spanWaterfallSummary.textContent =
+      state.lang === "en"
+        ? `Reasoning Waterfall (${spans.length} spans${totalTok})`
+        : `Agent 推理轨迹瀑布图（${spans.length} 步${totalTok}）`;
+    el.spanWaterfallList.innerHTML = spans
+      .map((s) => {
+        const tok = s.prompt_tokens || s.completion_tokens ? ` · ${s.prompt_tokens}/${s.completion_tokens} tok` : "";
+        const inStr = s.input_data && Object.keys(s.input_data).length ? `in: ${JSON.stringify(s.input_data)}` : "";
+        const outStr = s.output_summary && Object.keys(s.output_summary).length ? `out: ${JSON.stringify(s.output_summary)}` : "";
+        const meta = [inStr, outStr].filter(Boolean).join(" | ").slice(0, 260);
+        return `
+          <div class="span-row kind-${escapeHtml(s.kind)} status-${escapeHtml(s.status)}">
+            <div class="span-row-head">
+              <span>Step ${s.step} · [${escapeHtml(s.kind)}] ${escapeHtml(s.name)}</span>
+              <span>${escapeHtml(s.status)} · ${s.duration_ms || 0}ms${tok}</span>
+            </div>
+            ${meta ? `<div class="span-row-meta">${escapeHtml(meta)}</div>` : ""}
+          </div>`;
+      })
+      .join("");
+  }
+
+  async function refreshThreads() {
+    try {
+      const data = await apiJson("/api/agent/threads?limit=30");
+      const threads = data.threads || [];
+      const cur = state.activeThreadId || "";
+      const opts = [`<option value="">${state.lang === "en" ? "+ New Thread" : "+ 新建会话"}</option>`];
+      for (const th of threads) {
+        const icon = th.status === "waiting_approval" ? "⏸" : th.status === "completed" ? "✓" : "…";
+        const label = `${icon} ${String(th.title || th.thread_id).slice(0, 30)} (${th.total_steps}s)`;
+        opts.push(`<option value="${escapeHtml(th.thread_id)}"${th.thread_id === cur ? " selected" : ""}>${escapeHtml(label)}</option>`);
+      }
+      el.threadSelect.innerHTML = opts.join("");
+    } catch {
+      /* ignore transient thread list errors */
+    }
+  }
+
+  async function loadThread(threadId) {
+    if (!threadId) {
+      state.activeThreadId = null;
+      clearTrace();
+      setAi(t("ai_initial"), "ai_status_ready", "done", "");
+      state.aiHasContent = false;
+      return;
+    }
+    try {
+      const detail = await apiJson(`/api/agent/threads/${encodeURIComponent(threadId)}`);
+      state.activeThreadId = detail.thread_id;
+      clearTrace();
+      const badge = `v3 · ${detail.total_steps}s · ${detail.usage ? detail.usage.total_tokens : 0} tok`;
+      const transcript = (detail.messages || [])
+        .filter((m) => m.content)
+        .map((m) => `${m.role === "user" ? "🧑 " : "🤖 "}${m.content}`)
+        .join("\n\n");
+      setAi(transcript || detail.final_answer || "(empty thread)", "ask_done", detail.status === "waiting_approval" ? "busy" : "done", badge);
+      renderSpanWaterfall(detail.spans, detail.usage);
+      if (detail.rag_hits && detail.rag_hits.length) renderRagSources(detail.rag_hits);
+      if (detail.status === "waiting_approval" && detail.pending_approval) {
+        showHitlCard(detail.pending_approval);
+      }
+    } catch (err) {
+      setStatus(`Load thread failed: ${err.message}`);
+    }
+  }
+
+  async function resolveHitlApproval(decision) {
+    if (!state.activeThreadId) return;
+    let editedArgs = null;
+    if (decision === "approve") {
+      try {
+        editedArgs = JSON.parse(el.hitlArgs.value || "{}");
+      } catch (err) {
+        setStatus(`Invalid JSON arguments: ${err.message}`);
+        return;
+      }
+    }
+    setBusy(true);
+    setStatus(decision === "approve" ? "Resuming approved action…" : "Sending rejection…");
+    try {
+      const data = await apiJson(`/api/agent/threads/${encodeURIComponent(state.activeThreadId)}/resume`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          decision,
+          edited_args: editedArgs,
+          rejection_reason: decision === "reject" ? "User rejected via dashboard UI" : "",
+        }),
+      });
+      hideHitlCard();
+      const badge = `v3 · ${data.steps || 1}s · ${data.usage ? data.usage.total_tokens : 0} tok · ${data.latency_ms}ms`;
+      setAi(data.final_answer || `[${data.status}]`, "ask_done", "done", badge);
+      renderSpanWaterfall(data.spans, data.usage);
+      if (data.status === "waiting_approval" && data.pending_approval) {
+        showHitlCard(data.pending_approval);
+      }
+      await refreshThreads();
+      await fetchFocusTickers();
+      setStatus(decision === "approve" ? "Approved action completed" : "Action rejected");
+    } catch (err) {
+      setStatus(`Resume failed: ${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function loadMemoryModal() {
+    el.memoryModal.classList.remove("hidden");
+    el.memoryContent.innerHTML = `<div class="obs-row">Loading…</div>`;
+    try {
+      const data = await apiJson("/api/agent/memories");
+      const mems = data.memories || [];
+      el.memoryContent.innerHTML = mems.length
+        ? mems
+            .map(
+              (m) => `
+            <div class="obs-row">
+              <div class="obs-row-top">
+                <span>[${escapeHtml(m.category)}] <strong>${escapeHtml(m.memory_key)}</strong></span>
+                <span><button type="button" class="btn btn-danger btn-xs" data-del-mem="${m.id}">✕</button></span>
+              </div>
+              <div class="obs-row-body">${escapeHtml(m.content)}</div>
+            </div>`
+            )
+            .join("")
+        : `<div class="obs-row">No long-term memories yet. Mention your account type (e.g. ISA), risk tolerance, or monthly DCA budget in Autonomous v3 mode, or add one above.</div>`;
+    } catch (err) {
+      el.memoryContent.innerHTML = `<div class="obs-row">Failed to load memories: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  async function addMemory() {
+    const category = $("mem-category").value || "preference";
+    const memoryKey = $("mem-key").value.trim() || `pref_${Date.now()}`;
+    const content = $("mem-content").value.trim();
+    if (!content) return;
+    try {
+      await apiJson("/api/agent/memories", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ memory_key: memoryKey, category, content }),
+      });
+      $("mem-key").value = "";
+      $("mem-content").value = "";
+      await loadMemoryModal();
+      setStatus("Memory saved");
+    } catch (err) {
+      setStatus(`Save memory failed: ${err.message}`);
+    }
+  }
+
+  async function deleteMemory(id) {
+    try {
+      await apiJson(`/api/agent/memories/${encodeURIComponent(id)}`, { method: "DELETE" });
+      await loadMemoryModal();
+    } catch (err) {
+      setStatus(`Delete memory failed: ${err.message}`);
+    }
   }
 
   function renderRagSources(hits) {
@@ -1022,6 +1236,11 @@
     const question = el.questionInput.value.trim();
     if (!question) return;
 
+    if (state.askMode === "agent_v3") {
+      await askAutonomousV3(question);
+      return;
+    }
+
     setBusy(true);
     clearTrace();
     el.aiDot.className = "ai-dot busy";
@@ -1125,6 +1344,125 @@
         setAi(streamedText || "(no response)", "ask_done", "done");
       }
 
+      setStatus(t("ask_done"));
+      refreshMetrics();
+    } catch (err) {
+      setAi(`${t("ask_fail")}: ${err.message}`, "ask_fail", "error");
+      setStatus(t("ask_fail"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function askAutonomousV3(question) {
+    setBusy(true);
+    clearTrace();
+    el.aiDot.className = "ai-dot busy";
+    el.aiStatus.textContent = t("asking");
+    el.aiOutput.textContent = "";
+    setAiBadge("Autonomous v3 SSE");
+    setStatus(t("asking"));
+
+    let finalPayload = null;
+    try {
+      const res = await fetch("/api/agent/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          question,
+          lang: state.lang,
+          thread_id: state.activeThreadId,
+        }),
+      });
+      if (!res.ok || !res.body) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split("\n\n");
+        buffer = frames.pop() || "";
+
+        for (const frame of frames) {
+          const line = frame.trim();
+          if (!line.startsWith("data:")) continue;
+          let ev;
+          try {
+            ev = JSON.parse(line.slice(5).trim());
+          } catch {
+            continue;
+          }
+
+          if (ev.type === "memory_sync") {
+            upsertTraceChip("mem", `Mem ${ev.recalled}↑/${ev.saved}+`, "done");
+          } else if (ev.type === "agent_start" && ev.thread_id) {
+            state.activeThreadId = ev.thread_id;
+          } else if (ev.type === "reasoning_start") {
+            upsertTraceChip(`r-${ev.step}`, `Step ${ev.step} Think…`, "running");
+          } else if (ev.type === "reasoning_done") {
+            const nCalls = (ev.tool_calls || []).length;
+            upsertTraceChip(
+              `r-${ev.step}`,
+              nCalls ? `Step ${ev.step} → ${nCalls} tool(s)` : `Step ${ev.step} Draft`,
+              "done"
+            );
+          } else if (ev.type === "tool_start") {
+            upsertTraceChip(`t-${ev.step}-${ev.id}`, `${ev.tool}…`, "running");
+          } else if (ev.type === "tool_done") {
+            upsertTraceChip(
+              `t-${ev.step}-${ev.id}`,
+              `${ev.tool} ${ev.ok ? ev.duration_ms + "ms" : ev.error_type || "ERR"}`,
+              ev.ok ? "done" : "warn"
+            );
+          } else if (ev.type === "rag_hits") {
+            renderRagSources(ev.hits);
+          } else if (ev.type === "critic") {
+            upsertTraceChip(
+              `c-${ev.step}`,
+              ev.valid ? "Critic PASS" : "Critic REPLAN",
+              ev.valid ? "done" : "warn"
+            );
+          } else if (ev.type === "approval_required") {
+            upsertTraceChip("hitl", `⏸ HITL ${ev.approval.tool_name}`, "running");
+            showHitlCard(ev.approval);
+          } else if (ev.type === "error") {
+            throw new Error(ev.message || "stream error");
+          } else if (ev.type === "done") {
+            finalPayload = ev;
+          }
+        }
+      }
+
+      if (finalPayload) {
+        if (finalPayload.thread_id) state.activeThreadId = finalPayload.thread_id;
+        const tok = finalPayload.usage ? finalPayload.usage.total_tokens : 0;
+        const badge = `v3 · ${finalPayload.steps || 1}s · ${tok} tok · ${finalPayload.latency_ms}ms`;
+        if (finalPayload.status === "waiting_approval") {
+          setAi(
+            state.lang === "en"
+              ? "Paused for your approval before executing a state-mutating action."
+              : "已暂停执行：该动作会修改系统状态，请在上方审批卡片确认参数后点击批准或拒绝。",
+            "asking",
+            "busy",
+            badge
+          );
+          showHitlCard(finalPayload.pending_approval);
+        } else {
+          setAi(finalPayload.final_answer || "(no response)", "ask_done", "done", badge);
+        }
+        renderSpanWaterfall(finalPayload.spans, finalPayload.usage);
+        if (finalPayload.rag_hits && finalPayload.rag_hits.length) {
+          renderRagSources(finalPayload.rag_hits);
+        }
+      }
+
+      await refreshThreads();
       setStatus(t("ask_done"));
       refreshMetrics();
     } catch (err) {
@@ -1296,6 +1634,23 @@
     });
 
     $("btn-ask").addEventListener("click", askAI);
+    el.threadSelect.addEventListener("change", () => loadThread(el.threadSelect.value));
+    $("btn-new-thread").addEventListener("click", () => {
+      el.threadSelect.value = "";
+      loadThread("");
+    });
+    $("btn-hitl-approve").addEventListener("click", () => resolveHitlApproval("approve"));
+    $("btn-hitl-reject").addEventListener("click", () => resolveHitlApproval("reject"));
+    $("btn-memories").addEventListener("click", loadMemoryModal);
+    $("memory-close").addEventListener("click", () => el.memoryModal.classList.add("hidden"));
+    el.memoryModal.addEventListener("click", (event) => {
+      if (event.target === el.memoryModal) el.memoryModal.classList.add("hidden");
+    });
+    $("btn-mem-add").addEventListener("click", addMemory);
+    el.memoryContent.addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-del-mem]");
+      if (btn) deleteMemory(btn.dataset.delMem);
+    });
     $("btn-inspect").addEventListener("click", inspectAI);
     $("btn-refresh").addEventListener("click", refreshData);
     $("btn-start").addEventListener("click", startMonitor);
@@ -1369,6 +1724,7 @@
   setInterval(tickClock, 1000);
   connectWS();
   fetchFocusTickers();
+  refreshThreads();
   fetchAlerts();
   refreshMetrics();
   setInterval(fetchAlerts, 10000);

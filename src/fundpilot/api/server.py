@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -44,6 +44,7 @@ from fundpilot.api.schemas import (
     Trading212ConfigRequest,
     Trading212SyncRequest,
 )
+from fundpilot.api.security import SlidingWindowRateLimiter, verify_write_token
 from fundpilot.config import (
     FRONTEND_DIR,
     LAST_SNAPSHOT_FILE,
@@ -127,6 +128,7 @@ def create_app(
     rag_retriever = retriever
     sem_cache = semantic_cache
     v3_runtime = agent_runtime
+    rate_limiter = SlidingWindowRateLimiter(max_requests=60, window_seconds=60.0)
 
     def _get_runtime() -> AgentRuntime:
         nonlocal v3_runtime
@@ -235,7 +237,7 @@ def create_app(
             **data,
         }
 
-    @application.post("/api/broker/t212/config")
+    @application.post("/api/broker/t212/config", dependencies=[Depends(verify_write_token)])
     async def t212_save_config(req: Trading212ConfigRequest):
         """Save read-only T212 credentials to local .env and hot-reload (never echoes secrets)."""
         saved = save_t212_config(
@@ -1012,8 +1014,9 @@ def create_app(
         return _save_cp
 
     @application.post("/api/agent/run")
-    async def agent_v3_run(req: AgentRunRequest):
+    async def agent_v3_run(req: AgentRunRequest, request: Request):
         """Run the v3.0 autonomous StateGraph Agent with persistent checkpoints & HITL support."""
+        rate_limiter.check_request(request, scope="agent")
         try:
             loop = asyncio.get_running_loop()
             watchlist = load_watchlist()
@@ -1090,7 +1093,124 @@ def create_app(
             logger.exception("/api/agent/run failed")
             raise HTTPException(500, str(exc)) from exc
 
-    @application.post("/api/agent/threads/{thread_id}/resume")
+    @application.post("/api/agent/stream")
+    async def agent_v3_stream(req: AgentRunRequest, request: Request):
+        """Stream real-time v3.0 autonomous StateGraph events (reasoning, tool calls, HITL, final) over SSE."""
+        rate_limiter.check_request(request, scope="agent")
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        def _emit(ev: dict[str, Any]) -> None:
+            loop.call_soon_threadsafe(queue.put_nowait, ev)
+
+        async def _producer() -> None:
+            try:
+                watchlist = load_watchlist()
+                poll = await asyncio.to_thread(get_fresh_or_poll, watchlist, req.force_refresh)
+                broker_pf = await repo.get_broker_portfolio("trading212")
+                broker_pos = broker_pf.get("positions") or []
+
+                prior_messages: list[dict[str, Any]] | None = None
+                if req.thread_id:
+                    existing_cp = await repo.get_latest_checkpoint(req.thread_id)
+                    if existing_cp and isinstance(existing_cp.get("messages"), list):
+                        prior_messages = existing_cp["messages"]
+
+                portfolio_ctx = ""
+                if broker_pos:
+                    top_pos = ", ".join(
+                        f"{p['ticker']}({p['weight']*100:.1f}%, {p['market_value']:.0f} {p['currency']})"
+                        for p in broker_pos[:8]
+                    )
+                    portfolio_ctx = f"Synced Trading 212 holdings: {top_pos}"
+
+                extracted_mems = extract_user_memories(req.question)
+                saved_mems: list[dict[str, Any]] = []
+                for mem in extracted_mems:
+                    saved_mems.append(
+                        await repo.upsert_agent_memory(
+                            memory_key=mem.memory_key,
+                            category=mem.category,
+                            content=mem.content,
+                            source_thread_id=req.thread_id,
+                            confidence=mem.confidence,
+                        )
+                    )
+
+                all_memories = await repo.list_agent_memories(limit=100)
+                recalled_mems = rank_relevant_memories(
+                    req.question,
+                    all_memories,
+                    embedder=_get_rag().embedder,
+                    top_k=6,
+                )
+                memory_ctx = format_memory_context(recalled_mems)
+                if recalled_mems or saved_mems:
+                    _emit(
+                        {
+                            "type": "memory_sync",
+                            "recalled": len(recalled_mems),
+                            "saved": len(saved_mems),
+                        }
+                    )
+
+                runtime = _get_runtime()
+                result = await asyncio.to_thread(
+                    runtime.run,
+                    req.question,
+                    current_poll=poll,
+                    watchlist=watchlist,
+                    lang=req.lang,
+                    thread_id=req.thread_id,
+                    prior_messages=prior_messages,
+                    memory_context=memory_ctx,
+                    portfolio_context=portfolio_ctx,
+                    broker_holdings=broker_pos,
+                    action_callbacks=_build_sync_action_callbacks(loop),
+                    on_event=_emit,
+                    on_checkpoint=_build_checkpoint_callback(loop),
+                )
+                result["recalled_memories"] = recalled_mems
+                result["saved_memories"] = saved_mems
+                await repo.record_agent_run(
+                    mode="agent_v3",
+                    lang=req.lang,
+                    question=req.question,
+                    final_answer=result.get("final_answer") or f"[{result.get('status')}]",
+                    latency_ms=int(result.get("latency_ms") or 0),
+                    attempts=int(result.get("steps") or 1),
+                    critic_passed=result.get("critic_passed"),
+                    plan=result.get("tools_used") or [],
+                )
+                await queue.put({"type": "done", "mode": "agent_v3", **result})
+            except Exception as exc:
+                logger.exception("/api/agent/stream failed")
+                await queue.put({"type": "error", "message": str(exc)})
+            finally:
+                await queue.put(None)
+
+        async def _event_stream() -> AsyncIterator[str]:
+            task = asyncio.create_task(_producer())
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    yield _sse_format(item)
+            finally:
+                if not task.done():
+                    task.cancel()
+
+        return StreamingResponse(
+            _event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @application.post(
+        "/api/agent/threads/{thread_id}/resume",
+        dependencies=[Depends(verify_write_token)],
+    )
     async def agent_v3_resume(thread_id: str, req: AgentResumeRequest):
         """Resume a paused WAITING_APPROVAL agent checkpoint after human approval or rejection."""
         latest_cp = await repo.get_latest_checkpoint(thread_id)
@@ -1156,7 +1276,7 @@ def create_app(
     ):
         return {"memories": await repo.list_agent_memories(category=category, limit=limit)}
 
-    @application.post("/api/agent/memories")
+    @application.post("/api/agent/memories", dependencies=[Depends(verify_write_token)])
     async def upsert_agent_memory(req: AgentMemoryCreateRequest):
         saved = await repo.upsert_agent_memory(
             memory_key=req.memory_key,
@@ -1166,7 +1286,7 @@ def create_app(
         )
         return {"ok": True, "memory": saved}
 
-    @application.delete("/api/agent/memories/{memory_id}")
+    @application.delete("/api/agent/memories/{memory_id}", dependencies=[Depends(verify_write_token)])
     async def delete_agent_memory(memory_id: int):
         deleted = await repo.delete_agent_memory(memory_id)
         if not deleted:

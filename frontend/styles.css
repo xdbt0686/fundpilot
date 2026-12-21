@@ -331,6 +331,75 @@ html, body {
 .t212-input:focus { border-color: var(--accent); }
 .t212-select { flex: 0 0 150px; }
 
+/* ── v3 Agent Thread Bar, HITL Approval Gate & Span Waterfall ──────────── */
+.thread-select {
+  max-width: 170px;
+  padding: 2px 6px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  outline: none;
+}
+.thread-select:focus { border-color: var(--accent); }
+
+.hitl-card {
+  margin: 8px 14px 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: rgba(210, 153, 34, 0.12);
+  border: 1px solid rgba(210, 153, 34, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.hitl-card.hidden { display: none; }
+.hitl-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: #f0c050;
+}
+.hitl-reason { font-size: 12px; color: var(--text); }
+.hitl-args {
+  width: 100%;
+  padding: 6px 8px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  resize: vertical;
+}
+.hitl-actions { display: flex; gap: 8px; }
+
+.span-row {
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--surface2);
+  border-left: 3px solid var(--accent);
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+.span-row.kind-tool_call { border-left-color: var(--success); }
+.span-row.kind-critic { border-left-color: #a371f7; }
+.span-row.kind-approval_gate { border-left-color: var(--warning); }
+.span-row.status-error, .span-row.status-needs_revision { border-left-color: var(--danger); }
+.span-row-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-heading);
+  margin-bottom: 2px;
+}
+.span-row-meta { color: var(--text-dim); word-break: break-word; }
+
 .ai-dot {
   width: 7px;
   height: 7px;

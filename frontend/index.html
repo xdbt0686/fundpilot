@@ -32,6 +32,11 @@
       <div class="panel-header">
         <span class="panel-title" data-i18n="frame_ai">AI 分析</span>
         <div class="panel-meta">
+          <select id="thread-select" class="thread-select" title="Agent Threads">
+            <option value="">+ New Thread</option>
+          </select>
+          <button type="button" id="btn-new-thread" class="btn btn-neutral btn-xs" data-i18n="btn_new_thread">新会话</button>
+          <button type="button" id="btn-memories" class="btn btn-neutral btn-xs" data-i18n="btn_memories">记忆</button>
           <span id="ai-badge" class="meta-badge hidden"></span>
           <div class="ai-dot" id="ai-dot"></div>
           <span id="ai-status" data-i18n="ai_status_ready">就绪</span>
@@ -39,7 +44,23 @@
       </div>
       <div class="panel-body">
         <div id="agent-trace" class="agent-trace hidden"></div>
+        <div id="hitl-card" class="hitl-card hidden">
+          <div class="hitl-head">
+            <span id="hitl-title">⏸ Human Approval Required</span>
+            <span id="hitl-tool-badge" class="meta-badge"></span>
+          </div>
+          <div id="hitl-reason" class="hitl-reason"></div>
+          <textarea id="hitl-args" class="hitl-args" rows="3"></textarea>
+          <div class="hitl-actions">
+            <button type="button" id="btn-hitl-approve" class="btn btn-success btn-xs" data-i18n="hitl_approve">批准并继续执行</button>
+            <button type="button" id="btn-hitl-reject" class="btn btn-danger btn-xs" data-i18n="hitl_reject">拒绝动作</button>
+          </div>
+        </div>
         <div id="ai-output"></div>
+        <details id="span-waterfall" class="rag-sources hidden">
+          <summary id="span-waterfall-summary">Agent Reasoning Waterfall</summary>
+          <div id="span-waterfall-list" class="rag-sources-list"></div>
+        </details>
         <details id="rag-sources" class="rag-sources hidden" open>
           <summary id="rag-sources-summary">Sources</summary>
           <div id="rag-sources-list" class="rag-sources-list"></div>
@@ -52,8 +73,9 @@
       <div class="panel-header">
         <span class="panel-title" data-i18n="frame_control">提问 / 控制</span>
         <div class="mode-switch" role="group" aria-label="AI Mode">
-          <button type="button" class="mode-btn active" data-mode="fast" data-i18n="mode_fast">快速路由</button>
-          <button type="button" class="mode-btn" data-mode="agent" data-i18n="mode_agent">三层 Agent</button>
+          <button type="button" class="mode-btn" data-mode="fast" data-i18n="mode_fast">快速路由</button>
+          <button type="button" class="mode-btn" data-mode="agent" data-i18n="mode_agent">DAG v2</button>
+          <button type="button" class="mode-btn active" data-mode="agent_v3" data-i18n="mode_v3">自主 Agent v3</button>
         </div>
       </div>
       <div class="panel-body ctrl-body">
@@ -219,6 +241,28 @@
         <button type="button" id="btn-t212-save" class="btn btn-success btn-xs" data-i18n="t212_save_sync">保存并同步</button>
       </div>
       <div id="t212-content" class="obs-content"></div>
+    </div>
+  </div>
+
+  <!-- Long-Term Investor Memory Drawer Modal -->
+  <div id="memory-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <span class="panel-title" data-i18n="mem_title">Agent 长期记忆管理</span>
+        <button type="button" id="memory-close" class="btn btn-neutral btn-xs">✕</button>
+      </div>
+      <div class="t212-config-bar">
+        <select id="mem-category" class="t212-input t212-select">
+          <option value="profile">profile</option>
+          <option value="constraint">constraint</option>
+          <option value="preference" selected>preference</option>
+          <option value="decision">decision</option>
+        </select>
+        <input type="text" id="mem-key" class="t212-input" placeholder="Key (e.g. tech_cap)" />
+        <input type="text" id="mem-content" class="t212-input" placeholder="Memory content..." />
+        <button type="button" id="btn-mem-add" class="btn btn-success btn-xs" data-i18n="mem_add">添加</button>
+      </div>
+      <div id="memory-content" class="obs-content"></div>
     </div>
   </div>
 

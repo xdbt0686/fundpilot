@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from fundpilot.agent.event_agent import EventAgent
+from fundpilot.agent.runtime import AgentRuntime
 from fundpilot.config import (
     LAST_SNAPSHOT_FILE,
     MONITOR_STATE_FILE,
@@ -89,6 +90,111 @@ def can_call_ai(state: dict[str, Any], current_ts: str, cooldown_minutes: int) -
         return True
     elapsed = minutes_between(last_call, current_ts)
     return True if elapsed is None else elapsed >= cooldown_minutes
+
+
+def _has_high_severity_events(trigger_result: dict[str, Any]) -> bool:
+    events = trigger_result.get("events") or []
+    return any(
+        str(ev.get("severity") or "").lower() in {"critical", "warning", "high", "strong"}
+        for ev in events
+        if isinstance(ev, dict)
+    )
+
+
+def investigate_monitor_events(
+    current_poll: dict[str, Any],
+    trigger_result: dict[str, Any],
+    *,
+    watchlist: list[str] | None = None,
+    lang: str = "zh",
+    runtime: AgentRuntime | None = None,
+    event_agent: EventAgent | None = None,
+    db_manager: DatabaseManager | None = None,
+) -> dict[str, Any]:
+    """Proactively dispatch autonomous AgentRuntime investigation on high-severity market events.
+
+    Falls back to single-turn EventAgent for routine low-severity heartbeats or LLM errors.
+    """
+    events = trigger_result.get("events") or []
+    if not _has_high_severity_events(trigger_result):
+        agent = event_agent or EventAgent()
+        return agent.analyze_monitor_cycle(
+            current_poll=current_poll,
+            trigger_result=trigger_result,
+            lang=lang,
+        )
+
+    event_lines = [
+        f"- [{ev.get('severity', 'warning')}] {ev.get('ticker') or 'MARKET'}: {ev.get('title', '')} ({ev.get('message', '')})"
+        for ev in events[:6]
+        if isinstance(ev, dict)
+    ]
+    if lang == "en":
+        prompt = (
+            "Proactive Market Anomaly Investigation:\n"
+            + "\n".join(event_lines)
+            + "\n\nInvestigate the root cause (check live prices, Hybrid RAG news, and portfolio risk "
+            "if relevant) and produce a concise grounded alert briefing with citations."
+        )
+    else:
+        prompt = (
+            "主动监控异动调查任务：\n"
+            + "\n".join(event_lines)
+            + "\n\n请自主核查相关标的实时行情、检索 Hybrid RAG 最新新闻证据并评估组合风险影响，"
+            "输出一份简洁、带引用编号的异动研报简报。"
+        )
+
+    checkpoints: list[dict[str, Any]] = []
+    try:
+        agent_rt = runtime or AgentRuntime(max_steps=5)
+        run_res = agent_rt.run(
+            prompt,
+            current_poll=current_poll,
+            watchlist=watchlist or load_watchlist(),
+            lang=lang,
+            on_checkpoint=lambda st: checkpoints.append(st.to_checkpoint_dict()),
+        )
+        if checkpoints:
+            _persist_proactive_checkpoints(checkpoints[-1], db_manager=db_manager)
+
+        if run_res.get("status") == "completed" and run_res.get("final_answer"):
+            return {
+                "mode": "proactive_agent",
+                "thread_id": run_res.get("thread_id"),
+                "tools_used": run_res.get("tools_used", []),
+                "steps": run_res.get("steps", 1),
+                "summary": trigger_result.get("market_summary", {}),
+                "events": events,
+                "ai_text": run_res["final_answer"],
+            }
+    except Exception as exc:
+        logger.warning("Proactive autonomous investigation failed; falling back to EventAgent: %s", exc)
+
+    fallback = event_agent or EventAgent()
+    return fallback.analyze_monitor_cycle(
+        current_poll=current_poll,
+        trigger_result=trigger_result,
+        lang=lang,
+    )
+
+
+def _persist_proactive_checkpoints(
+    state_dict: dict[str, Any],
+    *,
+    db_manager: DatabaseManager | None = None,
+) -> None:
+    async def _save() -> None:
+        db = db_manager or get_db_manager()
+        await db.init_db()
+        repo = FundPilotRepository(db)
+        await repo.save_agent_checkpoint(state_dict)
+        if db_manager is None:
+            await db.close()
+
+    try:
+        asyncio.run(_save())
+    except Exception as exc:
+        logger.warning("Failed to persist proactive agent checkpoint: %s", exc)
 
 
 def _print_poll_summary(poll: dict[str, Any]) -> None:
@@ -236,10 +342,12 @@ def run_monitor_loop(
             )
 
             if should_run_ai and ai_allowed:
-                ai_result = agent.analyze_monitor_cycle(
+                ai_result = investigate_monitor_events(
                     current_poll=current_poll,
                     trigger_result=trigger_result,
+                    watchlist=watchlist,
                     lang=lang,
+                    event_agent=agent,
                 )
                 notify_user("FundPilot 监控提醒", build_notification_text(ai_result))
 
