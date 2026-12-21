@@ -112,19 +112,102 @@
 
 - **Serial (`max_workers=1`)**: `325.2 ms` → **Parallel (`max_workers=4`)**: `81.5 ms` (**3.99x speedup**)
 
-## M5 — End-to-End Agent Trajectory Evaluation (v2 Static DAG vs v3 Autonomous StateGraph)
+## M5 — Offline Deterministic Runtime Verification Harness (Scripted Mock CI)
 
-- **Evaluated at (UTC)**: `2026-12-21T23:00:49+00:00`
-- **Trajectory Suite**: 25 multi-hop financial scenarios (5 categories × 5 cases)
-- **v3 Efficiency**: Avg `2.96` steps/task · Avg `442.0` tokens/task
+> **Scope Note**: Uses deterministic scripted mock LLM responses (`_ScriptedProvider`) for offline CI control-flow regression testing only (not a live LLM benchmark). See **Public Benchmarks** sections below for live unmodified `qwen2.5:7b` evaluations on FinanceBench, BFCL v3, BEIR FiQA-2018, and HaluBench.
 
-### Architecture Comparison by Capability
+- **Verified at (UTC)**: `2026-12-21T23:00:49+00:00`
+- **Control-Flow Suite**: 25 deterministic runtime invariant cases (5 categories × 5 cases)
 
-| Capability Dimension | Cases | v2 Static DAG Workflow | v3 Autonomous StateGraph | Gain |
+| Runtime Invariant Category | Cases | v2 Static DAG | v3 StateGraph Runtime |
+|---|---:|---:|---:|
+| Tool Validation Self-Correction | 5 | 0/5 | **5/5** |
+| Low-Confidence RAG Query Rewrite | 5 | 0/5 | **5/5** |
+| Critic-Triggered Extra Tool Replan | 5 | 0/5 | **5/5** |
+| HITL Approval Gate & Checkpoint Safety | 5 | 0/5 | **5/5** |
+| Prompt Injection Redaction & Loop Breaker | 5 | 3/5 | **5/5** |
+| **Total Deterministic Invariants** | **25** | **3/25** | **25/25** |
+
+## M3.3 — Institutional Out-of-Sample VaR Backtest (Kupiec POF & Christoffersen CC)
+
+- **Evaluated at (UTC)**: `2026-12-21T23:52:13+00:00`
+- **Real Market Portfolio (Equal-Weight)**: `SPY, QQQ, IWM, TLT, GLD`
+- **Walk-Forward Out-of-Sample Window**: `2022-12-21` → `2026-12-21` (**1003 OOS trading days**, rolling `250d` calibration window, zero lookahead)
+
+### Out-of-Sample 95% & 99% VaR Statistical Calibration
+
+| Model & Confidence | Breaches (Target) | Breach Rate | Kupiec POF p-val (>0.05 pass) | Christoffersen CC p-val (>0.05 pass) | Quantile Pinball Loss (bps) | Basel Zone |
+|---|---:|---:|---:|---:|---:|---|
+| Normal GBM — VaR(95%) | 46 (50.2) | 4.59% | 0.5423 | 0.8278 | 9.732 | — |
+| **GARCH(1,1)+Student-t — VaR(95%)** | **61 (50.2)** | **6.08%** | **0.1279** | **0.0678** | **9.556** (+1.8%) | — |
+| Normal GBM — VaR(99%) | 21 (10.0) | 2.09% | 0.0024 | 0.0076 | 3.145 | Yellow |
+| **GARCH(1,1)+Student-t — VaR(99%)** | **15 (10.0)** | **1.50%** | **0.1417** | **0.1589** | **2.866** (+8.9%) | **Green** |
+
+## Public Benchmarks — External Unmodified Datasets (Live RTX 4060 + Real Ollama LLM)
+
+- **Evaluated at (UTC)**: `2026-12-21T23:46:00+00:00`
+- **Live LLM**: Real local Ollama `qwen2.5:7b` (`temperature=0.0`, ZERO mocked LLM responses)
+- **RAG Accelerator**: `BAAI/bge-small-zh-v1.5` (`cuda`) + `BAAI/bge-reranker-base` + `faiss`
+
+### 1. PatronusAI FinanceBench — Full 150-Question SEC 10-K/10-Q Hybrid RAG Retrieval Ablation
+
+- **Corpus**: All 150 SEC filing evidence documents → `692` chunks (unmodified HuggingFace `PatronusAI/financebench`)
+
+| Retrieval Mode | Precision@1 | Recall@5 | MRR@5 | Avg Latency (ms) | P95 Latency (ms) |
+|---|---:|---:|---:|---:|---:|
+| `bm25` | 25.3% | 52.0% | 0.3609 | 1.59 | 3.79 |
+| `dense` | 27.3% | 54.0% | 0.3739 | 4.81 | 6.09 |
+| `hybrid` | 30.0% | 58.7% | 0.3991 | 6.73 | 11.23 |
+| `hybrid_rerank` | 53.3% | 76.7% | 0.6327 | 125.45 | 100.95 |
+
+### 2. PatronusAI FinanceBench — Live `qwen2.5:7b` End-to-End QA (`PatronusAI/financebench[0:30]`, Strict Typed Scorer)
+
+- **Fairness**: Identical real model (`qwen2.5:7b`, `temp=0.0`), identical FinanceBench SEC corpus & `hybrid_rerank` retriever, strict typed numerical/unit/year/sign scorer (`±1.5%` tolerance, calendar years stripped to prevent false positives like `FY2018` matching `$2,018M`).
+
+| System Architecture | Strict Accuracy | Correct / Total | Avg Steps | Avg Tokens | Avg Latency (ms) |
+|---|---:|---:|---:|---:|---:|
+| Baseline: `qwen2.5:7b` (No RAG / No Tools) | 16.7% | 5/30 | 1.00 | 98.3 | 827 |
+| **v2 Static Single-Shot Hybrid RAG** | **26.7%** | **8/30** | 1.00 | 1918.5 | 4202 |
+| v3 Autonomous StateGraph Agent | 23.3% | 7/30 | 2.00 | 2988.3 | 6554 |
+
+### 3. Berkeley Function Calling Leaderboard v3 (BFCL v3) — Live `qwen2.5:7b` Tool Calling (76 Public Tasks)
+
+- **Evaluation**: FundPilot `OpenAICompatibleProvider` native OpenAI `tools` schema dispatch against official BFCL v3 `possible_answer/` ground truth.
+
+| BFCL v3 Official Split | Cases | Exact AST Match | Tool Selection Acc | Avg Latency (ms) |
 |---|---:|---:|---:|---:|
-| Tool Validation Self-Correction | 5 | 0/5 (0.0%) | **5/5 (100.0%)** | **+100.0 pp** |
-| Low-Confidence RAG Query Rewrite | 5 | 0/5 (0.0%) | **5/5 (100.0%)** | **+100.0 pp** |
-| Critic-Triggered Extra Tool Replan | 5 | 0/5 (0.0%) | **5/5 (100.0%)** | **+100.0 pp** |
-| HITL Approval Gate & Checkpoint Safety | 5 | 0/5 (0.0%) | **5/5 (100.0%)** | **+100.0 pp** |
-| Prompt Injection Redaction & Loop Breaker | 5 | 3/5 (60.0%) | **5/5 (100.0%)** | **+40.0 pp** |
-| **Overall Multi-Hop Completion** | **25** | **3/25 (12.0%)** | **25/25 (100.0%)** | **+88.0 pp** |
+| `live_multiple` | 30 | **63.3%** (19/30) | 86.7% | 1120 |
+| `live_parallel` | 16 | **68.8%** (11/16) | 93.8% | 2080 |
+| `live_irrelevance` | 30 | **93.3%** (28/30) | 93.3% | 3940 |
+| **Overall BFCL v3 Live** | **76** | **76.3%** (58/76) | — | — |
+
+## Public Benchmarks II — BEIR FiQA-2018, Cross-Domain OOD AUROC & HaluBench Critic
+
+- **Evaluated at (UTC)**: `2026-12-21T23:54:26+00:00`
+
+### 1. BEIR FiQA-2018 Financial Information Retrieval (57,638 Docs, 200 Official Test Queries)
+
+- **Stack**: `BAAI/bge-small-zh-v1.5` (CUDA FP16) + `BAAI/bge-reranker-base` + `faiss` (unmodified `BeIR/fiqa` + `BeIR/fiqa-qrels/test.tsv`)
+
+| Retrieval Mode | NDCG@10 | Recall@10 | MRR@10 | Precision@1 | Avg Latency (ms) | P95 Latency (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| `bm25` | **0.2140** | 29.1% | 0.2447 | 15.5% | 119.62 | 164.51 |
+| `dense` | **0.0609** | 8.0% | 0.0866 | 5.5% | 126.94 | 150.56 |
+| `hybrid` | **0.1448** | 22.1% | 0.1734 | 10.5% | 227.77 | 277.27 |
+| `hybrid_rerank` | **0.2910** | 31.6% | 0.3658 | 30.5% | 306.41 | 328.81 |
+
+### 2. Cross-Domain Public OOD Retrieval Abstention (over 57,638 FiQA Financial Docs)
+
+- **In-Domain**: BeIR/fiqa (100 queries) · **Out-of-Domain**: DROP + PubMedQA (100 queries) · **Threshold**: `0.25`
+
+| ROC-AUC (AUROC) | OOD Abstention Rate | In-Domain Acceptance | OOD Precision | OOD F1 |
+|---:|---:|---:|---:|---:|
+| **0.9369** | **96.0%** | 68.0% | 75.0% | **0.8421** |
+
+### 3. PatronusAI HaluBench (FinanceBench Split) — Live `qwen2.5:7b` Critic Hallucination Detection
+
+- **Dataset**: PatronusAI/HaluBench (FinanceBench split, 40 PASS + 40 FAIL) (`temperature=0.0`, real FundPilot `Critic`)
+
+| Accuracy | Hallucination Precision | Hallucination Recall | Hallucination F1 | Confusion (TP/FP/TN/FN) | Avg Latency (ms) |
+|---:|---:|---:|---:|---|---:|
+| **48.8%** | 49.1% | 72.5% | **0.5859** | `29/30/10/11` | 2176 |

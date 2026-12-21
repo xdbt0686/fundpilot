@@ -6,20 +6,20 @@ A local-first, industrial-grade **Autonomous Financial AI Agent & Quantitative R
 
 ---
 
-## Measured Highlights (NVIDIA RTX 4060 Laptop GPU, 8 GB VRAM)
+## Measured Highlights (Authoritative Public Benchmarks & Real RTX 4060 Hardware)
 
-All metrics below are reproduced by scripts under [`evals/`](evals/) and logged in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md):
+All metrics below are reproduced on **unmodified external public datasets** and **real multi-year market history** via [`evals/`](evals/) and logged in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) (ZERO mocked LLM benchmark claims):
 
-| Subsystem | Baseline | Upgraded Implementation | Measured Improvement |
+| Subsystem & Public Benchmark | Baseline | Upgraded Implementation | Measured Real Result |
 |---|---|---|---|
-| **Autonomous Agent Trajectory** (25 multi-hop cases) | v2 Static DAG Workflow (`12.0%`) | **v3 Autonomous StateGraph + Typed Registry + HITL + Critic Replan** | **100.0% completion (+88.0 pp)** · avg `2.96` steps · `100%` self-correction & HITL safety |
-| **Financial Hybrid RAG** (40 bilingual queries) | BM25 / Dense (`82.5%` P@1) | **BM25 + FAISS + BGE-small-zh + BGE-Reranker (CUDA FP16)** | **100.0% P@1 (+17.5 pp)** · **100.0% Recall@5** · `48.3 ms` avg · `669 MB` peak VRAM |
-| **OOD Abstention Guardrail** (10 unanswerable) | Uncalibrated double-sigmoid (`0%`) | Calibrated Cross-Encoder probability threshold (`0.25`) | **100.0% OOD abstention** · **97.5% in-domain acceptance** |
-| **Vector Store Scaling** (10,000 × 512d) | NumPy BLAS (`2.162 ms`) | **FAISS `IndexFlatIP`** | **0.828 ms (2.61x speedup)** |
-| **CUDA Monte Carlo — Cholesky GBM** (100k × 252d × 10 assets) | NumPy CPU (`4,812.9 ms`) | **PyTorch CUDA FP16/FP32 + log-space cumsum** | **73.3 ms (65.7x speedup)** · `1,691 MB` VRAM · `|ΔVaR| = 0.14 pp` |
-| **CUDA Monte Carlo — Student-t GARCH(1,1)** (100k × 252d × 10 assets) | NumPy CPU (`5,417.2 ms`) | **2D GPU State Recursion + Shared Tail Scaling (`ν=5.5`)** | **330.6 ms (16.4x speedup)** · **`216.7 MB` VRAM (7.8x lower)** · catches `+1.17 pp` VaR(99%) fat-tail gap |
-| **Intent Router Evolution** (Train 327 / Test 62 / OOD 10) | v1 Regex (`80.7%`) → v2 n-gram MLP (`85.5%`) | **v3 BGE CUDA + PyTorch AMP Head + Entropy OOD** | **95.2% Acc (+14.5 pp)** · **0.9508 Macro-F1** · **70% OOD** · `5.7 ms` P99 |
-| **Critic & DAG Parallelism** (20 adversarial cases) | Single-Turn LLM (No Critic) | **Rule + Citation Critic & Kahn Parallel DAG** | **100% direction & fabricated-citation interception** · **3.99x DAG parallelism** |
+| **Out-of-Sample VaR Calibration** (`SPY/QQQ/IWM/TLT/GLD`, **1,003 OOS days**, `2022–2026`) | Normal GBM (`VaR99` **Basel Yellow**, 21 breaches, Kupiec `p=0.0024` ❌) | **Lag-Verified CCC-GARCH(1,1) + Student-t MLE** | **`VaR99` Basel Green** (15 breaches, Kupiec `p=0.1417` ✅, CC `p=0.1589` ✅) · **+8.9% OOS Pinball Loss** |
+| **CUDA Monte Carlo — Cholesky GBM** (100k × 252d × 10 assets) | Single-threaded NumPy CPU (`4,812.9 ms`) | **PyTorch CUDA FP16/FP32 + log-space cumsum** | **73.3 ms (65.7x speedup)** · `1,691 MB` VRAM · `|ΔVaR| = 0.14 pp` |
+| **CUDA Monte Carlo — Student-t GARCH(1,1)** (100k × 252d × 10 assets) | Single-threaded NumPy CPU (`5,417.2 ms`) | **2D GPU State Recursion + Shared Tail Scaling** | **330.6 ms (16.4x speedup)** · **`216.7 MB` VRAM (7.8x lower)** |
+| **Public Financial RAG — `PatronusAI/financebench`** (Full **150** SEC 10-K/10-Q filings, 692 chunks) | BM25 (`25.3%` P@1 / `52.0%` R@5) | **BM25 + FAISS + CUDA BGE FP16 + Cross-Encoder** | **53.3% P@1 (+28.0 pp)** · **76.7% Recall@5 (+24.7 pp)** · **0.6327 MRR@5** |
+| **Public Financial IR — `BEIR FiQA-2018`** (**57,638** real docs, 200 official test queries) | BM25 (`0.2140` NDCG@10 / `0.2447` MRR@10) | **Hybrid RRF + Cross-Encoder Rerank (FAISS CUDA)** | **0.2910 NDCG@10 (+36.0%)** · **0.3658 MRR@10 (+49.5%)** · **30.5% P@1** |
+| **Public Cross-Domain OOD Abstention** (100 FiQA vs 100 DROP/PubMedQA over 57k docs) | Uncalibrated double-sigmoid | **Calibrated Cross-Encoder Probability Gate (`0.25`)** | **0.9369 AUROC** · **96.0% OOD Abstention** · **0.8421 OOD F1** |
+| **Public Tool-Calling — `BFCL v3` Live** (**76** official tasks, real Ollama `qwen2.5:7b`) | — | **FundPilot `OpenAICompatibleProvider` Native Tools** | **76.3% Exact AST (58/76)** · `93.8%` parallel tool acc · `93.3%` irrelevance abstention |
+| **Public Live QA & Critic** (`FinanceBench[0:30]` strict typed scorer + `HaluBench` 80 cases, `qwen2.5:7b`) | No-RAG `qwen2.5:7b` (`16.7%`) | **Hybrid RAG (`26.7%`, +10.0 pp) & Critic Judge** | HaluBench Critic: **72.5% Hallucination Recall** (`0.5859` F1) · documented 7B FP/arithmetic trade-offs |
 
 ---
 

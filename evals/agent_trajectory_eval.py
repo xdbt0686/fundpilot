@@ -506,30 +506,26 @@ def run_trajectory_eval() -> dict[str, Any]:
 
 def render_markdown_section(res: dict[str, Any]) -> str:
     lines = [
-        "## M5 — End-to-End Agent Trajectory Evaluation (v2 Static DAG vs v3 Autonomous StateGraph)",
+        "## M5 — Offline Deterministic Runtime Verification Harness (Scripted Mock CI)",
         "",
-        f"- **Evaluated at (UTC)**: `{res['evaluated_at']}`",
-        f"- **Trajectory Suite**: {res['total_cases']} multi-hop financial scenarios (5 categories × 5 cases)",
-        f"- **v3 Efficiency**: Avg `{res['v3_avg_steps']:.2f}` steps/task · Avg `{res['v3_avg_tokens']:.1f}` tokens/task",
+        "> **Scope Note**: Uses deterministic scripted mock LLM responses (`_ScriptedProvider`) for fast offline CI control-flow regression testing (not a live LLM benchmark). See **Public Benchmarks** below for live unmodified `qwen2.5:7b` evaluations on FinanceBench, BFCL v3, BEIR FiQA-2018, and HaluBench.",
         "",
-        "### Architecture Comparison by Capability",
+        f"- **Verified at (UTC)**: `{res['evaluated_at']}`",
+        f"- **Control-Flow Suite**: {res['total_cases']} deterministic runtime invariant cases (5 categories × 5 cases)",
         "",
-        "| Capability Dimension | Cases | v2 Static DAG Workflow | v3 Autonomous StateGraph | Gain |",
-        "|---|---:|---:|---:|---:|",
+        "| Runtime Invariant Category | Cases | v2 Static DAG | v3 StateGraph Runtime |",
+        "|---|---:|---:|---:|",
     ]
     for row in res["breakdown"]:
-        gain = (row["v3_rate"] - row["v2_rate"]) * 100.0
         lines.append(
-            f"| {row['category']} | {row['total']} | {row['v2_passed']}/{row['total']} ({row['v2_rate']:.1%}) | "
-            f"**{row['v3_passed']}/{row['total']} ({row['v3_rate']:.1%})** | **+{gain:.1f} pp** |"
+            f"| {row['category']} | {row['total']} | {row['v2_passed']}/{row['total']} | "
+            f"**{row['v3_passed']}/{row['total']}** |"
         )
-    overall_gain = (res["v3_completion_rate"] - res["v2_completion_rate"]) * 100.0
     lines.extend(
         [
-            f"| **Overall Multi-Hop Completion** | **{res['total_cases']}** | "
-            f"**{res['v2_passed']}/{res['total_cases']} ({res['v2_completion_rate']:.1%})** | "
-            f"**{res['v3_passed']}/{res['total_cases']} ({res['v3_completion_rate']:.1%})** | "
-            f"**+{overall_gain:.1f} pp** |",
+            f"| **Total Deterministic Invariants** | **{res['total_cases']}** | "
+            f"**{res['v2_passed']}/{res['total_cases']}** | "
+            f"**{res['v3_passed']}/{res['total_cases']}** |",
             "",
         ]
     )

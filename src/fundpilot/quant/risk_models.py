@@ -74,8 +74,13 @@ def _ewma_current_variance(returns: np.ndarray, decay: float = 0.94) -> float:
     return max(var, 1e-8)
 
 
-def _estimate_garch_alpha_beta(returns: np.ndarray) -> tuple[float, float]:
-    """Calibrate stationary GARCH(1,1) (alpha, beta) via variance-targeted quasi-log-likelihood grid."""
+def _estimate_garch_alpha_beta(returns: np.ndarray) -> tuple[float, float, np.ndarray, float]:
+    """Calibrate stationary GARCH(1,1) (alpha, beta) via variance-targeted QML grid.
+
+    Returns (alpha, beta, h_series, h_next) where:
+      - h_series[t] = Var(r_t | F_{t-1}) uses ONLY past shocks up to t-1 (strictly no lookahead)
+      - h_next      = Var(r_T | F_{T-1}) is the 1-step-ahead conditional variance after the last obs.
+    """
     r = returns - np.mean(returns)
     r2 = r * r
     long_var = max(float(np.mean(r2)), 1e-8)
@@ -90,47 +95,81 @@ def _estimate_garch_alpha_beta(returns: np.ndarray) -> tuple[float, float]:
     ]
     best_ab = (0.08, 0.88)
     best_nll = float("inf")
+    best_h = np.full(len(r2), long_var, dtype=np.float64)
+    best_h_next = long_var
 
     for alpha, beta in candidates:
         omega = (1.0 - alpha - beta) * long_var
         h = long_var
+        h_series = np.empty(len(r2), dtype=np.float64)
         nll = 0.0
-        for val_r2 in r2:
-            h = max(omega + alpha * float(val_r2) + beta * h, 1e-10)
+        for idx, val_r2 in enumerate(r2):
+            # Strict F_{t-1} conditioning: record h_t and evaluate log-likelihood BEFORE observing r_t^2
+            h_series[idx] = h
             nll += math.log(h) + float(val_r2) / h
+            h = max(omega + alpha * float(val_r2) + beta * h, 1e-10)
         if nll < best_nll:
             best_nll = nll
             best_ab = (alpha, beta)
+            best_h = h_series
+            best_h_next = h
 
-    return best_ab
+    return best_ab[0], best_ab[1], best_h, best_h_next
 
 
-def _estimate_student_df(log_returns: np.ndarray) -> tuple[float, float]:
-    """Estimate shared Multivariate Student-t degrees of freedom from excess kurtosis."""
+def _estimate_student_df(std_residuals: np.ndarray) -> tuple[float, float]:
+    """Estimate shared Multivariate Student-t degrees of freedom via exact standardized-t MLE.
+
+    Uses properly lagged GARCH standardized residuals z_t = eps_t / sqrt(h_t | F_{t-1}) so
+    extreme tail shocks are never squashed by same-day variance lookahead. Maximizes the
+    unit-variance Student-t log-likelihood over nu in [4.5, 25.0] (far lower variance than
+    4th-moment excess kurtosis).
+    """
+    all_z: list[np.ndarray] = []
     kurts: list[float] = []
-    for col in range(log_returns.shape[1]):
-        x = log_returns[:, col]
+    for col in range(std_residuals.shape[1]):
+        x = std_residuals[:, col]
         s = float(np.std(x, ddof=1))
         if s <= 1e-12 or len(x) < 10:
             continue
         z = (x - float(np.mean(x))) / s
-        # Fisher excess kurtosis (0 for normal)
-        ek = float(np.mean(z**4)) - 3.0
-        kurts.append(max(0.0, ek))
+        all_z.append(z)
+        kurts.append(max(0.0, float(np.mean(z**4)) - 3.0))
 
-    avg_ek = float(np.mean(kurts)) if kurts else 1.5
-    if avg_ek <= 0.25:
-        return 25.0, avg_ek
-    # For Student-t(nu), excess kurtosis = 6 / (nu - 4) => nu = 4 + 6 / ek
-    est_df = 4.0 + 6.0 / avg_ek
-    return float(np.clip(est_df, 4.5, 25.0)), avg_ek
+    avg_ek = float(np.mean(kurts)) if kurts else 0.0
+    if not all_z:
+        return 10.0, avg_ek
+
+    z_flat = np.concatenate(all_z)
+    z2 = z_flat * z_flat
+    n_obs = float(z2.size)
+
+    # Exact unit-variance Student-t(nu) log-likelihood grid search (nu > 4 for finite kurtosis)
+    # If X ~ std-t(nu) with Var(X)=1, then X = sqrt((nu-2)/nu) * T_nu, density:
+    # f(z; nu) = Gamma((nu+1)/2) / (Gamma(nu/2) * sqrt(pi*(nu-2))) * (1 + z^2 / (nu-2))^(-(nu+1)/2)
+    nu_grid = np.linspace(4.5, 25.0, 83)
+    best_nu = 25.0
+    best_ll = -float("inf")
+    for nu in nu_grid:
+        nu_f = float(nu)
+        const = (
+            math.lgamma(0.5 * (nu_f + 1.0))
+            - math.lgamma(0.5 * nu_f)
+            - 0.5 * math.log(math.pi * (nu_f - 2.0))
+        )
+        ll = n_obs * const - 0.5 * (nu_f + 1.0) * float(np.sum(np.log1p(z2 / (nu_f - 2.0))))
+        if ll > best_ll:
+            best_ll = ll
+            best_nu = nu_f
+
+    return round(best_nu, 2), avg_ek
 
 
 def fit_garch_t_params(
     log_returns_df: pd.DataFrame,
     *,
     mean_shrinkage: float = 0.35,
-    cov_shrinkage: float = 0.15,
+    cov_shrinkage: float = 0.05,
     market_prior_ann: float = 0.07,
 ) -> GarchTParams:
     """Calibrate Multivariate Student-t + GARCH(1,1) parameters with shrunk mean & covariance.
@@ -146,26 +185,30 @@ def fit_garch_t_params(
     prior_daily = market_prior_ann / TRADING_DAYS_PER_YEAR
     shrunk_mu = (1.0 - mean_shrinkage) * sample_mu + mean_shrinkage * prior_daily
 
-    cov_shrunk = shrink_covariance(arr, shrinkage=cov_shrinkage)
-    corr = _cov_to_corr(cov_shrunk)
-
     alphas = np.zeros(n_assets, dtype=np.float64)
     betas = np.zeros(n_assets, dtype=np.float64)
     omegas = np.zeros(n_assets, dtype=np.float64)
     init_vars = np.zeros(n_assets, dtype=np.float64)
     long_vars = np.zeros(n_assets, dtype=np.float64)
+    std_resid = np.zeros_like(arr)
 
     for i in range(n_assets):
         col_ret = arr[:, i]
         lv = max(float(np.var(col_ret, ddof=1)), 1e-8)
-        a, b = _estimate_garch_alpha_beta(col_ret)
+        a, b, h_series, h_next = _estimate_garch_alpha_beta(col_ret)
         alphas[i] = a
         betas[i] = b
         omegas[i] = (1.0 - a - b) * lv
         long_vars[i] = lv
-        init_vars[i] = _ewma_current_variance(col_ret, decay=0.94)
+        # 1-step-ahead conditional variance Var(r_{T} | F_{T-1})
+        init_vars[i] = h_next if len(h_series) > 0 else _ewma_current_variance(col_ret)
+        std_resid[:, i] = (col_ret - float(np.mean(col_ret))) / np.sqrt(np.clip(h_series, 1e-10, None))
 
-    df_est, avg_ek = _estimate_student_df(arr)
+    # Estimate shrunk correlation matrix on strictly lagged GARCH-standardized residuals (CCC-GARCH)
+    cov_shrunk = shrink_covariance(std_resid, shrinkage=cov_shrinkage)
+    corr = _cov_to_corr(cov_shrunk)
+
+    df_est, avg_ek = _estimate_student_df(std_resid)
     return GarchTParams(
         tickers=tickers,
         mean_daily=shrunk_mu,

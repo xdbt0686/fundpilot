@@ -212,3 +212,60 @@ def test_euler_risk_contributions_and_stress_tests():
     stress = run_stress_tests(tickers, weights, cov)
     assert len(stress) == 4
     assert all(s["portfolio_impact_pct"] < 0.0 for s in stress)
+
+
+def test_garch_t_parameter_recovery_without_lookahead_bias():
+    """Verify strictly lagged F_{t-1} GARCH(1,1) + Student-t MLE recovers true nu=6.0 (never squashed to 25)."""
+    rng = np.random.default_rng(42)
+    n_days, n_assets, true_df = 1_800, 3, 6.0
+    omega, alpha, beta = 0.05 * 1e-4, 0.09, 0.86
+    returns = np.zeros((n_days, n_assets), dtype=np.float64)
+    h = np.full(n_assets, 1e-4, dtype=np.float64)
+    for t in range(n_days):
+        u = rng.chisquare(true_df)
+        eps = rng.standard_normal(n_assets) * np.sqrt((true_df - 2.0) / u)
+        shock = np.sqrt(h) * eps
+        returns[t] = shock
+        h = omega + alpha * (shock * shock) + beta * h
+
+    df_syn = pd.DataFrame(returns, columns=["A", "B", "C"])
+    params = fit_garch_t_params(df_syn)
+    assert 4.5 <= params.student_df <= 8.5
+    assert 0.06 <= float(params.alpha.mean()) <= 0.13
+    assert 0.80 <= float(params.beta.mean()) <= 0.92
+
+
+def test_strict_financebench_scorer_blocks_year_and_unit_false_positives():
+    from evals.public_benchmark import score_financebench_answer
+
+    # Calendar year 2018 MUST NOT match monetary target $2,018 million
+    ok_year, _ = score_financebench_answer(
+        "In FY2018, revenue was $2,117 million.",
+        "$2,018 million",
+        question="What was FY2018 revenue?",
+    )
+    assert ok_year is False
+
+    # Valid billion-to-million unit conversion MUST pass
+    ok_unit, _ = score_financebench_answer(
+        "In FY2018, revenue was $2.018 billion.",
+        "$2,018 million",
+        question="What was FY2018 revenue?",
+    )
+    assert ok_unit is True
+
+    # Wrong unit ($2.018M vs $2,018M) MUST fail
+    ok_wrong_unit, _ = score_financebench_answer(
+        "Revenue was $2.018 million.",
+        "$2,018 million",
+        question="What was FY2018 revenue?",
+    )
+    assert ok_wrong_unit is False
+
+    # Opposite direction polarity MUST fail
+    ok_dir, _ = score_financebench_answer(
+        "Operating margin decreased by -5.3%.",
+        "Operating margin increased by 5.3%",
+        question="How did margin change?",
+    )
+    assert ok_dir is False
