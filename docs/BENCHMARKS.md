@@ -33,7 +33,7 @@
 
 ## M3.1 — CUDA Monte Carlo Portfolio Risk & `torch.profiler` Benchmark
 
-- **Evaluated at (UTC)**: `2026-12-21T15:26:40+00:00`
+- **Evaluated at (UTC)**: `2026-12-21T16:25:14+00:00`
 - **Environment**: Python `3.13.0` · PyTorch `2.14.1+cu126` · GPU: `NVIDIA GeForce RTX 4060 Laptop GPU`
 - **Workload**: 10 correlated assets × 252 trading days (Cholesky GBM + Pathwise Max-Drawdown, avg of 3 trials after warm-up)
 
@@ -41,9 +41,9 @@
 
 | Paths | NumPy CPU (ms) | CUDA FP32 (ms) | FP32 Speedup | FP32 Peak VRAM | CUDA FP16 (ms) | FP16 Speedup | FP16 Peak VRAM |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 10,000 | 361.75 | 7.65 | **47.3x** | 306.1 MB | 9.06 | **40.0x** | 296.5 MB |
-| 50,000 | 1843.40 | 123.06 | **15.0x** | 1498.1 MB | 45.29 | **40.7x** | 1450.1 MB |
-| 100,000 | 3870.36 | 85.80 | **45.1x** | 2171.4 MB | 59.71 | **64.8x** | 1690.8 MB |
+| 10,000 | 478.30 | 7.69 | **62.2x** | 306.1 MB | 9.34 | **51.2x** | 296.5 MB |
+| 50,000 | 2473.68 | 128.16 | **19.3x** | 1498.1 MB | 48.05 | **51.5x** | 1450.1 MB |
+| 100,000 | 4812.94 | 166.91 | **28.8x** | 2171.4 MB | 73.27 | **65.7x** | 1690.8 MB |
 
 ### Numerical Parity Verification (100,000 paths)
 
@@ -51,22 +51,39 @@
 - **CUDA FP32**: Expected Return `16.23%`, VaR(95%) `25.09%` (|ΔVaR| = `0.51 pp`)
 - **CUDA FP16**: Expected Return `16.07%`, VaR(95%) `25.46%` (|ΔVaR| = `0.14 pp`)
 
+### Institutional Model: GARCH(1,1) + Multivariate Student-t (`ν=5.5`) Throughput & VRAM
+
+| Paths | NumPy CPU (ms) | CUDA FP32 (ms) | FP32 Speedup | FP32 Peak VRAM | CUDA FP16 (ms) | FP16 Speedup | FP16 Peak VRAM |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10,000 | 511.45 | 140.41 | **3.6x** | 38.6 MB | 195.81 | **2.6x** | 38.6 MB |
+| 50,000 | 2784.61 | 225.02 | **12.4x** | 156.7 MB | 164.84 | **16.9x** | 156.7 MB |
+| 100,000 | 5417.22 | 405.10 | **13.4x** | 217.7 MB | 330.58 | **16.4x** | 216.7 MB |
+
+### Fat-Tail Risk Gap: Normal GBM vs. GARCH(1,1) + Student-t (`ν=5.5`, 100k paths × 252d)
+
+| Risk Metric | Normal GBM | GARCH(1,1) + Student-t | Underestimation Gap |
+|---|---:|---:|---:|
+| VaR (95%) | 25.60% | 25.10% | -0.50 pp |
+| **CVaR / ES (95%)** | 32.56% | **33.09%** | **+0.53 pp** |
+| **VaR (99%)** | 36.96% | **38.12%** | **+1.17 pp** |
+| P95 Max Drawdown | -37.10% | -37.76% | -0.66 pp |
+
 ### Efficient Frontier Search (50,000 Long-Only Portfolios)
 
-- **NumPy CPU**: `7.83 ms` → **RTX CUDA**: `0.88 ms` (**8.9x speedup**)
+- **NumPy CPU**: `6.35 ms` → **RTX CUDA**: `1.05 ms` (**6.0x speedup**)
 
 ### `torch.profiler` Top CUDA Operators (50,000 paths × 252d, FP32)
 
 | Operator | Calls | Self CUDA (ms) | Self CPU (ms) |
 |---|---:|---:|---:|
-| `aten::mm` | 1 | 6.250 | 0.163 |
-| `ampere_sgemm_64x64_tn` | 12 | 6.203 | 0.000 |
-| `aten::add` | 1 | 5.098 | 0.031 |
-| `_ZN2at6native18elementwise_kernelILi128ELi2EZNS0_22gpu_kernel_impl_nocastINS0_15CUDAFunctor_addIfEEEEvRNS_18TensorIteratorBaseERKT_EUliE_EEviT1_` | 1 | 5.098 | 0.000 |
-| `aten::expm1` | 1 | 4.496 | 0.013 |
-| `_ZN2at6native29vectorized_elementwise_kernelILi4EZZZNS0_17expm1_kernel_cudaERNS_18TensorIteratorBaseEENKUlvE_clEvENKUlvE0_clEvEUlfE_St5arrayIPcLy2EELb0EEEviT0_T1_` | 1 | 4.496 | 0.000 |
-| `aten::addmv_` | 1 | 2.918 | 0.025 |
-| `_ZN8internal5gemvx6kernelIiiffffLb1ELb1ELb1ELb0ELi6ELb0E18cublasGemvParamsExIi30cublasGemvTensorStridedBatchedIKfES5_S3_IfEfEEENSt9enable_ifIXT5_EvE4typeET11_` | 1 | 2.918 | 0.000 |
+| `aten::mm` | 1 | 133.342 | 0.286 |
+| `ampere_sgemm_64x64_tn` | 12 | 133.178 | 0.000 |
+| `aten::normal_` | 1 | 104.159 | 0.174 |
+| `_ZN2at6native54_GLOBAL__N__9dd51990_21_DistributionNormal_cu_0c5b6e8543distribution_elementwise_grid_stride_kernelIfLi4EZNS0_9templates4cuda20normal_and_transformIffPNS_17CUDAGeneratorImplEZZZNS4_13normal_kernelIS7_EEvRKNS_10TensorBaseEddT_ENKUlvE_clEvENKUlvE0_clEvEUlfE_EEvRNS_18TensorIteratorBaseET1_T2_EUlP24curandStatePhilox4_32_10E0_ZNS1_27distribution_nullary_kernelIff6float4S7_SM_SF_EEvSH_SJ_RKT3_T4_EUlifE_EEvxNS_15PhiloxCudaStateESI_SJ_` | 1 | 104.159 | 0.000 |
+| `aten::add` | 1 | 69.670 | 0.037 |
+| `_ZN2at6native18elementwise_kernelILi128ELi2EZNS0_22gpu_kernel_impl_nocastINS0_15CUDAFunctor_addIfEEEEvRNS_18TensorIteratorBaseERKT_EUliE_EEviT1_` | 1 | 69.670 | 0.000 |
+| `aten::expm1` | 1 | 6.903 | 0.014 |
+| `_ZN2at6native29vectorized_elementwise_kernelILi4EZZZNS0_17expm1_kernel_cudaERNS_18TensorIteratorBaseEENKUlvE_clEvENKUlvE0_clEvEUlfE_St5arrayIPcLy2EELb0EEEviT0_T1_` | 1 | 6.903 | 0.000 |
 
 ## M3.2 — Intent Router Algorithm Evolution (v1 → v2 → v3)
 

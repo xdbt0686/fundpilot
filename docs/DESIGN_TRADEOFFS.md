@@ -56,6 +56,13 @@
   3. **End-to-End GPU Simplex Sampling**: Efficient Frontier weights are sampled directly on GPU via Dirichlet `-log(U) / sum` without host-to-device copy overhead (`7.83 ms → 0.88 ms`, **8.9x speedup**).
   4. **`torch.profiler` Findings**: Kernel profiling confirms compute is dominated by `ampere_sgemm` (`aten::mm`, 6.25 ms), `aten::add` (5.10 ms), and `expm1` (4.50 ms), with minimal Python/CPU dispatch overhead (< 0.25 ms).
 
+### 4.1 Upgrading Naive Normal GBM to Institutional GARCH(1,1) + Multivariate Student-t
+- **Financial Limitation of Normal GBM**: Standard Gaussian GBM assumes constant volatility and zero tail dependence, which systematically underestimates 95% CVaR and 99% VaR during regime shifts (e.g., 2020 liquidity shock, 2022 rate-hike selloff) and lets recent momentum outliers distort expected return drift.
+- **Model & GPU Engineering Choices**:
+  1. **Calibrated Dynamics (`risk_models.py`)**: Shrink sample mean returns toward a 7% annualized prior (Bayes-Stein style), apply diagonal-target covariance shrinkage, estimate per-asset stationary GARCH(1,1) $(\omega, \alpha, \beta)$ via variance-targeted quasi-log-likelihood initialized at RiskMetrics EWMA variance, and calibrate shared Student-t degrees of freedom $\nu \in [4.5, 25]$ from sample excess kurtosis.
+  2. **2D State-Recursion Memory Design**: Unlike 3D `(paths, days, assets)` GBM buffers, GARCH(1,1) is sequentially dependent across days (`h_t = omega + alpha * eps_{t-1}^2 + beta * h_{t-1}`). Keeping only active 2D `(chunk, N)` GPU state tensors (`h`, `cum_log_asset`, `log_wealth`, `running_peak`) eliminates the 3D tensor entirely and cuts 100k-path peak VRAM from **1,690.8 MB** down to **216.7 MB** (~7.8x lower VRAM, **16.4x FP16 speedup** over NumPy CPU) while sharing a per-step Gamma/chi-square scaling factor across assets to capture synchronous crash tail dependence.
+  3. **Risk Decomposition & Crisis Stress Tests**: Monte Carlo alone answers "how bad could it get", not "who causes it". Pairing simulation with exact **Euler Volatility Risk Contribution** ($\sum \text{RC}_i = 100\%$), **Monte Carlo Tail CVaR Attribution** (asset loss shares inside the worst 5% paths), and 4 deterministic **macro crisis stress tests** turns the risk modal into an actionable portfolio diagnostics tool.
+
 ---
 
 ## 5. Decoupling Workers & Multi-Instance WebSocket via EventBus (M4)

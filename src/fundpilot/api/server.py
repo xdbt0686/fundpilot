@@ -60,7 +60,17 @@ from fundpilot.quant.metrics import (
     compute_log_returns,
     fetch_close_matrix,
 )
-from fundpilot.quant.monte_carlo import simulate_efficient_frontier, simulate_portfolio_mc
+from fundpilot.quant.monte_carlo import (
+    simulate_efficient_frontier,
+    simulate_garch_t_mc,
+    simulate_portfolio_mc,
+)
+from fundpilot.quant.risk_models import (
+    compute_risk_contributions,
+    fit_garch_t_params,
+    run_stress_tests,
+    shrink_covariance,
+)
 from fundpilot.rag.ingest import (
     build_etf_profile_documents,
     fetch_watchlist_news,
@@ -379,8 +389,8 @@ def create_app(
                     raise ValueError(f"Insufficient historical price data for {chosen}")
                 log_ret = compute_log_returns(prices_df)
                 cols = list(log_ret.columns)
-                mu = log_ret.mean().to_numpy()
-                cov = log_ret.cov().to_numpy()
+                cov_shrunk = shrink_covariance(log_ret.to_numpy(dtype=float))
+                garch_params = fit_garch_t_params(log_ret)
 
                 aligned_weights = (
                     [weight_map[c] for c in cols]
@@ -388,18 +398,40 @@ def create_app(
                     else None
                 )
 
-                mc = simulate_portfolio_mc(
-                    cols,
-                    mu,
-                    cov,
-                    weights=aligned_weights,
-                    n_paths=req.n_paths,
-                    horizon_days=req.horizon_days,
-                    backend=req.backend,
-                    precision=req.precision,
-                )
+                if req.model == "garch_t":
+                    mc = simulate_garch_t_mc(
+                        garch_params,
+                        weights=aligned_weights,
+                        n_paths=req.n_paths,
+                        horizon_days=req.horizon_days,
+                        backend=req.backend,
+                        precision=req.precision,
+                    )
+                    normal_ref = simulate_portfolio_mc(
+                        cols,
+                        garch_params.mean_daily,
+                        cov_shrunk,
+                        weights=aligned_weights,
+                        n_paths=min(req.n_paths, 50_000),
+                        horizon_days=req.horizon_days,
+                        backend=req.backend,
+                        precision=req.precision,
+                    )
+                else:
+                    mc = simulate_portfolio_mc(
+                        cols,
+                        garch_params.mean_daily,
+                        cov_shrunk,
+                        weights=aligned_weights,
+                        n_paths=req.n_paths,
+                        horizon_days=req.horizon_days,
+                        backend=req.backend,
+                        precision=req.precision,
+                    )
+                    normal_ref = mc
+
                 frontier = simulate_efficient_frontier(
-                    cols, mu, cov, n_portfolios=50_000, backend=req.backend
+                    cols, garch_params.mean_daily, cov_shrunk, n_portfolios=50_000, backend=req.backend
                 )
                 current_weights = {
                     t: round(float(w), 4) for t, w in zip(mc.tickers, mc.weights, strict=True)
@@ -409,13 +441,33 @@ def create_app(
                     t: round(float(opt_weights.get(t, 0.0)) - float(current_weights.get(t, 0.0)), 4)
                     for t in mc.tickers
                 }
+                w_vec = [float(w) for w in mc.weights]
+                risk_contributions = compute_risk_contributions(
+                    cols,
+                    w_vec,
+                    cov_shrunk,
+                    tail_asset_returns=mc.tail_asset_returns,
+                )
+                stress_tests = run_stress_tests(cols, w_vec, cov_shrunk)
+
                 return {
                     "period": req.period,
+                    "model": req.model,
+                    "garch_calibration": garch_params.summary_dict(),
                     "weight_source": weight_source,
                     "current_weights": current_weights,
                     "rebalance_delta_to_max_sharpe": rebalance_delta,
                     "trading_days": len(log_ret),
                     "monte_carlo": mc.to_dict(),
+                    "normal_baseline": {
+                        "var_95_pct": round(normal_ref.var_95_pct, 2),
+                        "cvar_95_pct": round(normal_ref.cvar_95_pct, 2),
+                        "var_99_pct": round(normal_ref.var_99_pct, 2),
+                        "cvar_gap_pp": round(mc.cvar_95_pct - normal_ref.cvar_95_pct, 2),
+                        "var99_gap_pp": round(mc.var_99_pct - normal_ref.var_99_pct, 2),
+                    },
+                    "risk_contributions": risk_contributions,
+                    "stress_tests": stress_tests,
                     "efficient_frontier": frontier,
                     "correlation": compute_correlation_matrix(prices_df),
                     "asset_metrics": compute_asset_risk_metrics(prices_df),

@@ -417,6 +417,7 @@
       const body = useBrokerWeights
         ? {
             use_broker_weights: true,
+            model: "garch_t",
             period: "1y",
             n_paths: 100000,
             horizon_days: 252,
@@ -424,6 +425,7 @@
           }
         : {
             tickers: focusList.length >= 2 ? focusList : null,
+            model: "garch_t",
             period: "1y",
             n_paths: 100000,
             horizon_days: 252,
@@ -439,17 +441,53 @@
       const ef = data.efficient_frontier;
       const corr = data.correlation;
       const assets = data.asset_metrics || {};
+      const nb = data.normal_baseline || {};
+      const garch = data.garch_calibration || {};
+      const rcRows = data.risk_contributions || [];
+      const stressRows = data.stress_tests || [];
 
       el.riskSummary.innerHTML = [
+        `<span>Model: GARCH(1,1)+Student-t (ν=${garch.student_df ?? "--"})</span>`,
         `<span>Weights: ${escapeHtml(data.weight_source || "equal")}</span>`,
         `<span>Backend: ${escapeHtml(mc.backend_used)} (${escapeHtml(mc.device_name)})</span>`,
         `<span>Paths: ${mc.n_paths.toLocaleString()} × ${mc.horizon_days}d</span>`,
-        `<span>MC Time: ${mc.elapsed_ms}ms</span>`,
-        `<span>Frontier (50k): ${ef.elapsed_ms}ms</span>`,
+        `<span>MC: ${mc.elapsed_ms}ms</span>`,
         mc.peak_vram_mb ? `<span>Peak VRAM: ${mc.peak_vram_mb}MB</span>` : "",
       ]
         .filter(Boolean)
         .join("");
+
+      const tailGapHtml = nb.cvar_95_pct != null
+        ? `<div class="obs-row">
+            <div class="obs-row-top"><span>Fat-Tail & Dynamic Volatility Diagnostics (GARCH-t vs Normal GBM)</span><span>Persistence α+β = ${garch.persistence ?? "--"} · Kurtosis = ${garch.avg_excess_kurtosis ?? "--"}</span></div>
+            <div class="obs-row-body">Normal GBM VaR(95%) <strong>-${nb.var_95_pct}%</strong> / CVaR(95%) <strong>-${nb.cvar_95_pct}%</strong> / VaR(99%) <strong>-${nb.var_99_pct}%</strong>
+→ Student-t GARCH(1,1) captures <strong>${nb.cvar_gap_pp >= 0 ? "+" : ""}${nb.cvar_gap_pp} pp</strong> additional tail CVaR(95%) and <strong>${nb.var99_gap_pp >= 0 ? "+" : ""}${nb.var99_gap_pp} pp</strong> VaR(99%) risk vs naive normal assumption.</div>
+          </div>`
+        : "";
+
+      const rcHtml = rcRows.length
+        ? `<div class="obs-row">
+            <div class="obs-row-top"><span>Euler Risk Attribution (Capital Weight % vs Volatility & Tail CVaR Risk Contribution %)</span><span>Σ Risk Contrib = 100%</span></div>
+            <div class="heatmap-wrap"><table class="heatmap-table"><thead><tr><th>Ticker</th><th>Capital Wt</th><th>Vol Risk Contrib</th><th>Risk/Wt Ratio</th><th>Tail CVaR Contrib</th><th>Standalone Vol</th></tr></thead><tbody>${rcRows
+              .map(
+                (r) =>
+                  `<tr><th>${escapeHtml(r.ticker)}</th><td>${r.weight_pct}%</td><td class="${r.risk_over_weight_ratio >= 1.3 ? "down" : ""}">${r.risk_contrib_pct}%</td><td>${r.risk_over_weight_ratio}x</td><td>${r.cvar_contrib_pct != null ? r.cvar_contrib_pct + "%" : "--"}</td><td>${r.standalone_vol_pct}%</td></tr>`
+              )
+              .join("")}</tbody></table></div>
+          </div>`
+        : "";
+
+      const stressHtml = stressRows.length
+        ? `<div class="obs-row">
+            <div class="obs-row-top"><span>Historical & Regime Crisis Stress Testing</span><span>Applied to Current Portfolio Weights</span></div>
+            <div class="risk-grid">${stressRows
+              .map(
+                (s) =>
+                  `<div class="risk-kpi"><div class="risk-kpi-label">${escapeHtml(state.lang === "en" ? s.name_en : s.name)} (${escapeHtml(s.horizon)})</div><div class="risk-kpi-val neg">${s.portfolio_impact_pct}%</div></div>`
+              )
+              .join("")}</div>
+          </div>`
+        : "";
 
       const kpisHtml = `
         <div class="risk-grid">
@@ -511,7 +549,7 @@
           <div class="heatmap-wrap"><table class="heatmap-table"><thead><tr><th>Ticker</th><th>Ann Ret</th><th>Ann Vol</th><th>Sharpe</th><th>Max DD</th><th>RSI(14)</th></tr></thead><tbody>${assetRows}</tbody></table></div>
         </div>`;
 
-      el.riskContent.innerHTML = kpisHtml + efHtml + heatmapHtml + metricsHtml;
+      el.riskContent.innerHTML = kpisHtml + tailGapHtml + rcHtml + stressHtml + efHtml + heatmapHtml + metricsHtml;
       setStatus(`${t("risk_done")} (${mc.backend_used} · ${mc.elapsed_ms}ms)`);
     } catch (err) {
       el.riskContent.innerHTML = `<div class="obs-row">${escapeHtml(t("risk_fail"))}: ${escapeHtml(err.message)}</div>`;

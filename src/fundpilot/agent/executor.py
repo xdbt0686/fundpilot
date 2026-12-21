@@ -188,7 +188,13 @@ def _run_tool(
         )
         from fundpilot.quant.monte_carlo import (
             simulate_efficient_frontier,
-            simulate_portfolio_mc,
+            simulate_garch_t_mc,
+        )
+        from fundpilot.quant.risk_models import (
+            compute_risk_contributions,
+            fit_garch_t_params,
+            run_stress_tests,
+            shrink_covariance,
         )
 
         raw_tickers = task.args.get("tickers") or extract_tickers(task.task, watchlist) or watchlist[:6]
@@ -202,13 +208,20 @@ def _run_tool(
 
         log_ret = compute_log_returns(prices_df)
         cols = list(log_ret.columns)
-        mu = log_ret.mean().to_numpy()
-        cov = log_ret.cov().to_numpy()
+        cov_shrunk = shrink_covariance(log_ret.to_numpy(dtype=float))
+        garch_params = fit_garch_t_params(log_ret)
 
-        mc = simulate_portfolio_mc(cols, mu, cov, n_paths=n_paths, backend="auto")
-        frontier = simulate_efficient_frontier(cols, mu, cov, n_portfolios=30_000, backend="auto")
+        mc = simulate_garch_t_mc(garch_params, n_paths=n_paths, backend="auto")
+        frontier = simulate_efficient_frontier(
+            cols, garch_params.mean_daily, cov_shrunk, n_portfolios=30_000, backend="auto"
+        )
         return {
+            "garch_calibration": garch_params.summary_dict(),
             "monte_carlo": mc.to_dict(),
+            "risk_contributions": compute_risk_contributions(
+                cols, mc.weights, cov_shrunk, tail_asset_returns=mc.tail_asset_returns
+            ),
+            "stress_tests": run_stress_tests(cols, mc.weights, cov_shrunk),
             "efficient_frontier": frontier,
             "correlation": compute_correlation_matrix(prices_df),
             "asset_metrics": compute_asset_risk_metrics(prices_df),

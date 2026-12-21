@@ -30,8 +30,42 @@ if str(SRC_DIR) not in sys.path:
 from fundpilot.quant.monte_carlo import (  # noqa: E402
     profile_cuda_monte_carlo,
     simulate_efficient_frontier,
+    simulate_garch_t_mc,
     simulate_portfolio_mc,
 )
+from fundpilot.quant.risk_models import GarchTParams  # noqa: E402
+
+
+def _make_realistic_garch_params(
+    tickers: list[str],
+    mu_daily: np.ndarray,
+    cov_daily: np.ndarray,
+    *,
+    student_df: float = 5.5,
+) -> GarchTParams:
+    """Build realistic stationary GARCH(1,1) + Multivariate Student-t parameters from mu/cov."""
+    n = len(tickers)
+    long_var = np.clip(np.diag(cov_daily), 1e-8, None)
+    std = np.sqrt(long_var)
+    corr = np.clip(cov_daily / np.outer(std, std), -0.999, 0.999)
+    np.fill_diagonal(corr, 1.0)
+    alpha = np.full(n, 0.09, dtype=np.float64)
+    beta = np.full(n, 0.87, dtype=np.float64)
+    omega = (1.0 - alpha - beta) * long_var
+    # Slight elevated current regime (1.15x unconditional variance)
+    init_var = long_var * 1.15
+    return GarchTParams(
+        tickers=tickers,
+        mean_daily=mu_daily,
+        omega=omega,
+        alpha=alpha,
+        beta=beta,
+        init_var=init_var,
+        long_run_var=long_var,
+        corr_matrix=corr,
+        student_df=student_df,
+        excess_kurtosis=round(6.0 / (student_df - 4.0), 2),
+    )
 
 
 def _make_realistic_portfolio(n_assets: int = 10) -> tuple[list[str], np.ndarray, np.ndarray]:
@@ -146,7 +180,73 @@ def run_cuda_benchmark(
         frontier_bench["cuda_ms"] = ef_cuda["elapsed_ms"]
         frontier_bench["speedup"] = round(ef_np["elapsed_ms"] / max(ef_cuda["elapsed_ms"], 1e-3), 2)
 
-    # 5. torch.profiler operator breakdown
+    # 5. GARCH(1,1) + Multivariate Student-t CUDA benchmark & Normal GBM tail-risk gap
+    garch_params = _make_realistic_garch_params(tickers, mu, cov, student_df=5.5)
+    simulate_garch_t_mc(garch_params, n_paths=5_000, horizon_days=horizon_days, backend="numpy", seed=1)
+    if has_cuda:
+        simulate_garch_t_mc(garch_params, n_paths=10_000, horizon_days=horizon_days, backend="torch_cuda", precision="fp32", seed=2)
+        simulate_garch_t_mc(garch_params, n_paths=10_000, horizon_days=horizon_days, backend="torch_cuda", precision="fp16", seed=3)
+
+    garch_scaling: list[dict[str, Any]] = []
+    for n_paths in path_counts:
+        np_g_times = [
+            simulate_garch_t_mc(
+                garch_params, n_paths=n_paths, horizon_days=horizon_days, backend="numpy", seed=100 + i
+            ).elapsed_ms
+            for i in range(trials)
+        ]
+        np_g_avg = sum(np_g_times) / len(np_g_times)
+        grow: dict[str, Any] = {"n_paths": n_paths, "numpy_ms": round(np_g_avg, 2)}
+        if has_cuda:
+            g_fp32_runs = [
+                simulate_garch_t_mc(
+                    garch_params, n_paths=n_paths, horizon_days=horizon_days, backend="torch_cuda", precision="fp32", seed=200 + i
+                )
+                for i in range(trials)
+            ]
+            g_fp16_runs = [
+                simulate_garch_t_mc(
+                    garch_params, n_paths=n_paths, horizon_days=horizon_days, backend="torch_cuda", precision="fp16", seed=300 + i
+                )
+                for i in range(trials)
+            ]
+            g_fp32_avg = sum(r.elapsed_ms for r in g_fp32_runs) / trials
+            g_fp16_avg = sum(r.elapsed_ms for r in g_fp16_runs) / trials
+            grow.update(
+                {
+                    "cuda_fp32_ms": round(g_fp32_avg, 2),
+                    "fp32_speedup": round(np_g_avg / max(g_fp32_avg, 1e-3), 2),
+                    "fp32_vram_mb": round(max(r.peak_vram_mb for r in g_fp32_runs), 1),
+                    "cuda_fp16_ms": round(g_fp16_avg, 2),
+                    "fp16_speedup": round(np_g_avg / max(g_fp16_avg, 1e-3), 2),
+                    "fp16_vram_mb": round(max(r.peak_vram_mb for r in g_fp16_runs), 1),
+                }
+            )
+        garch_scaling.append(grow)
+
+    garch_tail_ref = simulate_garch_t_mc(
+        garch_params,
+        n_paths=100_000,
+        horizon_days=horizon_days,
+        backend="torch_cuda" if has_cuda else "numpy",
+        precision="fp32",
+        seed=777,
+    )
+    tail_comparison = {
+        "student_df": garch_params.student_df,
+        "normal_var_95_pct": round(ref_np.var_95_pct, 2),
+        "normal_cvar_95_pct": round(ref_np.cvar_95_pct, 2),
+        "normal_var_99_pct": round(ref_np.var_99_pct, 2),
+        "normal_p95_mdd_pct": round(ref_np.p95_max_drawdown_pct, 2),
+        "garch_t_var_95_pct": round(garch_tail_ref.var_95_pct, 2),
+        "garch_t_cvar_95_pct": round(garch_tail_ref.cvar_95_pct, 2),
+        "garch_t_var_99_pct": round(garch_tail_ref.var_99_pct, 2),
+        "garch_t_p95_mdd_pct": round(garch_tail_ref.p95_max_drawdown_pct, 2),
+        "cvar_gap_pp": round(garch_tail_ref.cvar_95_pct - ref_np.cvar_95_pct, 2),
+        "var99_gap_pp": round(garch_tail_ref.var_99_pct - ref_np.var_99_pct, 2),
+    }
+
+    # 6. torch.profiler operator breakdown
     profiler_ops = (
         profile_cuda_monte_carlo(tickers, mu, cov, n_paths=50_000, horizon_days=horizon_days, precision="fp32", top_n=8)
         if has_cuda
@@ -165,6 +265,8 @@ def run_cuda_benchmark(
         "trials": trials,
         "parity": parity,
         "scaling": scaling_rows,
+        "garch_t_scaling": garch_scaling,
+        "tail_comparison": tail_comparison,
         "efficient_frontier": frontier_bench,
         "profiler_ops": profiler_ops,
     }
@@ -208,6 +310,41 @@ def render_markdown_section(res: dict[str, Any]) -> str:
         )
         lines.append(
             f"- **CUDA FP16**: Expected Return `{p['cuda_fp16_expected_return_pct']}%`, VaR(95%) `{p['cuda_fp16_var_95_pct']}%` (|ΔVaR| = `{p['fp16_var_diff_pp']} pp`)"
+        )
+
+    if res.get("garch_t_scaling"):
+        lines.extend(
+            [
+                "",
+                "### Institutional Model: GARCH(1,1) + Multivariate Student-t (`ν=5.5`) Throughput & VRAM",
+                "",
+                "| Paths | NumPy CPU (ms) | CUDA FP32 (ms) | FP32 Speedup | FP32 Peak VRAM | CUDA FP16 (ms) | FP16 Speedup | FP16 Peak VRAM |",
+                "|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for r in res["garch_t_scaling"]:
+            if "cuda_fp32_ms" in r:
+                lines.append(
+                    f"| {r['n_paths']:,} | {r['numpy_ms']:.2f} | {r['cuda_fp32_ms']:.2f} | **{r['fp32_speedup']:.1f}x** | "
+                    f"{r['fp32_vram_mb']:.1f} MB | {r['cuda_fp16_ms']:.2f} | **{r['fp16_speedup']:.1f}x** | {r['fp16_vram_mb']:.1f} MB |"
+                )
+            else:
+                lines.append(f"| {r['n_paths']:,} | {r['numpy_ms']:.2f} | N/A | N/A | N/A | N/A | N/A | N/A |")
+
+    tc = res.get("tail_comparison")
+    if tc:
+        lines.extend(
+            [
+                "",
+                f"### Fat-Tail Risk Gap: Normal GBM vs. GARCH(1,1) + Student-t (`ν={tc['student_df']}`, 100k paths × {res['horizon_days']}d)",
+                "",
+                "| Risk Metric | Normal GBM | GARCH(1,1) + Student-t | Underestimation Gap |",
+                "|---|---:|---:|---:|",
+                f"| VaR (95%) | {tc['normal_var_95_pct']:.2f}% | {tc['garch_t_var_95_pct']:.2f}% | {tc['garch_t_var_95_pct'] - tc['normal_var_95_pct']:+.2f} pp |",
+                f"| **CVaR / ES (95%)** | {tc['normal_cvar_95_pct']:.2f}% | **{tc['garch_t_cvar_95_pct']:.2f}%** | **{tc['cvar_gap_pp']:+.2f} pp** |",
+                f"| **VaR (99%)** | {tc['normal_var_99_pct']:.2f}% | **{tc['garch_t_var_99_pct']:.2f}%** | **{tc['var99_gap_pp']:+.2f} pp** |",
+                f"| P95 Max Drawdown | {tc['normal_p95_mdd_pct']:.2f}% | {tc['garch_t_p95_mdd_pct']:.2f}% | {tc['garch_t_p95_mdd_pct'] - tc['normal_p95_mdd_pct']:+.2f} pp |",
+            ]
         )
 
     lines.extend(["", "### Efficient Frontier Search (50,000 Long-Only Portfolios)", ""])

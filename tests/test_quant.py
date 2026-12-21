@@ -17,7 +17,13 @@ from fundpilot.quant.metrics import (
 )
 from fundpilot.quant.monte_carlo import (
     simulate_efficient_frontier,
+    simulate_garch_t_mc,
     simulate_portfolio_mc,
+)
+from fundpilot.quant.risk_models import (
+    compute_risk_contributions,
+    fit_garch_t_params,
+    run_stress_tests,
 )
 from fundpilot.rag.embedder import HashingDenseEmbedder
 
@@ -139,11 +145,69 @@ def test_quant_api_endpoints():
                 "n_paths": 5_000,
                 "horizon_days": 63,
                 "backend": "numpy",
+                "model": "garch_t",
             },
         )
         assert risk_resp.status_code == 200
         body = risk_resp.json()
         assert body["monte_carlo"]["backend_used"] == "numpy"
+        assert body["monte_carlo"]["model_type"] == "garch_t"
         assert body["monte_carlo"]["n_paths"] == 5_000
+        assert body["garch_calibration"] is not None
+        assert body["normal_baseline"] is not None
+        assert len(body["risk_contributions"]) == 3
+        assert abs(sum(r["risk_contrib_pct"] for r in body["risk_contributions"]) - 100.0) < 0.2
+        assert len(body["stress_tests"]) == 4
         assert "max_sharpe" in body["efficient_frontier"]
         assert len(body["correlation"]["matrix"]) == 3
+
+
+def test_garch_t_calibration_and_simulation_parity():
+    df = _synthetic_prices(180)
+    log_ret = compute_log_returns(df)
+    params = fit_garch_t_params(log_ret)
+
+    assert len(params.tickers) == 3
+    assert np.all(params.alpha + params.beta < 1.0)
+    assert np.all(params.omega > 0.0)
+    assert 4.5 <= params.student_df <= 25.0
+
+    res_np = simulate_garch_t_mc(params, n_paths=15_000, horizon_days=126, backend="numpy", seed=42)
+    res_auto = simulate_garch_t_mc(params, n_paths=15_000, horizon_days=126, backend="auto", seed=99)
+
+    assert res_np.model_type == "garch_t"
+    assert res_np.cvar_95_pct >= res_np.var_95_pct
+    assert res_np.var_99_pct >= res_np.var_95_pct
+    assert res_np.tail_asset_returns is not None
+    assert res_np.tail_asset_returns.shape[1] == 3
+    assert abs(res_np.var_95_pct - res_auto.var_95_pct) < 2.0
+    assert abs(res_np.cvar_95_pct - res_auto.cvar_95_pct) < 2.5
+
+    # Heavier tail (smaller df) must produce higher extreme tail CVaR than near-Gaussian df=25
+    heavy_params = fit_garch_t_params(log_ret)
+    heavy_params.student_df = 4.6
+    light_params = fit_garch_t_params(log_ret)
+    light_params.student_df = 25.0
+    res_heavy = simulate_garch_t_mc(heavy_params, n_paths=20_000, horizon_days=126, backend="numpy", seed=7)
+    res_light = simulate_garch_t_mc(light_params, n_paths=20_000, horizon_days=126, backend="numpy", seed=7)
+    assert res_heavy.cvar_95_pct > res_light.cvar_95_pct
+
+
+def test_euler_risk_contributions_and_stress_tests():
+    df = _synthetic_prices(140)
+    log_ret = compute_log_returns(df)
+    tickers = list(log_ret.columns)
+    weights = [0.5, 0.3, 0.2]
+    cov = log_ret.cov().to_numpy()
+
+    params = fit_garch_t_params(log_ret)
+    mc = simulate_garch_t_mc(params, weights=weights, n_paths=4_000, horizon_days=63, backend="numpy", seed=11)
+    rc = compute_risk_contributions(tickers, weights, cov, tail_asset_returns=mc.tail_asset_returns)
+
+    assert len(rc) == 3
+    assert abs(sum(r["risk_contrib_pct"] for r in rc) - 100.0) < 0.15
+    assert all(r["cvar_contrib_pct"] is not None for r in rc)
+
+    stress = run_stress_tests(tickers, weights, cov)
+    assert len(stress) == 4
+    assert all(s["portfolio_impact_pct"] < 0.0 for s in stress)

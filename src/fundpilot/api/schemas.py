@@ -46,6 +46,7 @@ class RiskSimRequest(BaseModel):
     tickers: list[str] | None = None
     weights: list[float] | None = None
     use_broker_weights: bool = False
+    model: Literal["garch_t", "normal_gbm"] = "garch_t"
     period: str = "1y"
     n_paths: int = Field(default=100_000, ge=1_000, le=500_000)
     horizon_days: int = Field(default=252, ge=5, le=1260)

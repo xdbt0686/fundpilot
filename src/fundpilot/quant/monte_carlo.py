@@ -18,10 +18,13 @@ from typing import Any, Literal
 
 import numpy as np
 
+from fundpilot.quant.risk_models import GarchTParams
+
 logger = logging.getLogger(__name__)
 
 BackendType = Literal["auto", "numpy", "torch_cpu", "torch_cuda"]
 PrecisionType = Literal["fp32", "fp16"]
+SimModelType = Literal["garch_t", "normal_gbm"]
 
 TRADING_DAYS = 252
 
@@ -48,11 +51,16 @@ class MonteCarloResult:
     percentiles_pct: dict[str, float]
     elapsed_ms: float
     peak_vram_mb: float = 0.0
+    model_type: str = "normal_gbm"
+    student_df: float | None = None
+    tail_asset_returns: np.ndarray | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "tickers": self.tickers,
             "weights": [round(w, 4) for w in self.weights],
+            "model_type": self.model_type,
+            "student_df": round(self.student_df, 2) if self.student_df is not None else None,
             "backend_used": self.backend_used,
             "device_name": self.device_name,
             "precision": self.precision,
@@ -134,6 +142,9 @@ def _summarize_paths(
     horizon_days: int,
     elapsed_ms: float,
     peak_vram_mb: float,
+    model_type: str = "normal_gbm",
+    student_df: float | None = None,
+    asset_terminal_returns: np.ndarray | None = None,
 ) -> MonteCarloResult:
     p5 = float(np.percentile(terminal_returns, 5))
     p1 = float(np.percentile(terminal_returns, 1))
@@ -142,10 +153,17 @@ def _summarize_paths(
     p75 = float(np.percentile(terminal_returns, 75))
     p95 = float(np.percentile(terminal_returns, 95))
 
-    tail_95 = terminal_returns[terminal_returns <= p5]
+    tail_mask_95 = terminal_returns <= p5
+    tail_95 = terminal_returns[tail_mask_95]
     tail_99 = terminal_returns[terminal_returns <= p1]
     cvar_95 = float(tail_95.mean()) if tail_95.size else p5
     cvar_99 = float(tail_99.mean()) if tail_99.size else p1
+
+    tail_assets = (
+        asset_terminal_returns[tail_mask_95]
+        if asset_terminal_returns is not None and asset_terminal_returns.shape[0] == terminal_returns.shape[0]
+        else None
+    )
 
     return MonteCarloResult(
         tickers=tickers,
@@ -175,6 +193,9 @@ def _summarize_paths(
         },
         elapsed_ms=elapsed_ms,
         peak_vram_mb=peak_vram_mb,
+        model_type=model_type,
+        student_df=student_df,
+        tail_asset_returns=tail_assets,
     )
 
 
@@ -332,6 +353,229 @@ def simulate_portfolio_mc(
         horizon_days=horizon_days,
         elapsed_ms=elapsed_ms,
         peak_vram_mb=peak_vram_mb,
+        model_type="normal_gbm",
+    )
+
+
+def _simulate_garch_t_numpy(
+    params: GarchTParams,
+    chol_corr: np.ndarray,
+    weights: np.ndarray,
+    n_paths: int,
+    horizon_days: int,
+    seed: int,
+    chunk_size: int = 20_000,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """CPU NumPy Multivariate Student-t + GARCH(1,1) dynamic volatility simulator."""
+    rng = np.random.default_rng(seed)
+    n_assets = len(params.tickers)
+    nu = max(float(params.student_df), 4.2)
+
+    mu = params.mean_daily.astype(np.float32)
+    omega = params.omega.astype(np.float32)
+    alpha = params.alpha.astype(np.float32)
+    beta = params.beta.astype(np.float32)
+    init_var = params.init_var.astype(np.float32)
+    chol_t = chol_corr.T.astype(np.float32)
+    w_f32 = weights.astype(np.float32)
+
+    term_list: list[np.ndarray] = []
+    mdd_list: list[np.ndarray] = []
+    asset_term_list: list[np.ndarray] = []
+
+    for start in range(0, n_paths, chunk_size):
+        bs = min(chunk_size, n_paths - start)
+        h = np.broadcast_to(init_var[None, :], (bs, n_assets)).copy()
+        log_wealth = np.zeros(bs, dtype=np.float32)
+        running_max = np.ones(bs, dtype=np.float32)
+        min_dd = np.zeros(bs, dtype=np.float32)
+        asset_cum_log = np.zeros((bs, n_assets), dtype=np.float32)
+
+        for _ in range(horizon_days):
+            z = rng.standard_normal((bs, n_assets), dtype=np.float32)
+            # Shared chi-square scaling creates realistic cross-asset tail dependence
+            chi2 = rng.chisquare(nu, size=(bs, 1)).astype(np.float32)
+            t_scale = np.sqrt((nu - 2.0) / np.maximum(chi2, 1e-4)).astype(np.float32)
+            eps = (z @ chol_t) * t_scale  # Unit-variance correlated Student-t shocks
+
+            sigma = np.sqrt(np.maximum(h, 1e-10))
+            shock = sigma * eps
+            r_log = np.clip(mu - 0.5 * h + shock, -0.85, 0.85)
+            h = np.clip(omega + alpha * (shock * shock) + beta * h, 1e-10, 0.25)
+
+            asset_cum_log += r_log
+            port_daily = np.expm1(r_log) @ w_f32
+            log_wealth += np.log1p(np.clip(port_daily, -0.95, 5.0))
+            wealth = np.exp(log_wealth)
+            running_max = np.maximum(running_max, wealth)
+            dd = (wealth - running_max) / running_max
+            min_dd = np.minimum(min_dd, dd)
+
+        term_list.append(np.expm1(log_wealth))
+        mdd_list.append(min_dd)
+        asset_term_list.append(np.expm1(np.clip(asset_cum_log, -5.0, 5.0)))
+
+    return np.concatenate(term_list), np.concatenate(mdd_list), np.concatenate(asset_term_list, axis=0)
+
+
+def _simulate_garch_t_torch(
+    params: GarchTParams,
+    chol_corr: np.ndarray,
+    weights: np.ndarray,
+    n_paths: int,
+    horizon_days: int,
+    seed: int,
+    device_str: str,
+    precision: PrecisionType,
+    chunk_size: int = 50_000,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """PyTorch CPU/CUDA Multivariate Student-t + GARCH(1,1) dynamic volatility simulator.
+
+    Day-by-day GARCH state recursion updates all chunk paths simultaneously on GPU,
+    eliminating the (paths, horizon, assets) 3D tensor allocation and keeping VRAM minimal.
+    """
+    import torch
+
+    device = torch.device(device_str)
+    is_cuda = device.type == "cuda"
+    shock_dtype = torch.float16 if (is_cuda and precision == "fp16") else torch.float32
+    nu = max(float(params.student_df), 4.2)
+
+    if is_cuda:
+        torch.cuda.reset_peak_memory_stats(device)
+        torch.cuda.synchronize(device)
+
+    torch.manual_seed(seed)
+    if is_cuda:
+        torch.cuda.manual_seed(seed)
+    gen = torch.Generator(device=device)
+    gen.manual_seed(seed)
+
+    n_assets = len(params.tickers)
+    gamma_dist = torch.distributions.Gamma(
+        torch.tensor(nu * 0.5, dtype=torch.float32, device=device),
+        torch.tensor(0.5, dtype=torch.float32, device=device),
+    )
+
+    with torch.no_grad():
+        mu = torch.tensor(params.mean_daily, dtype=torch.float32, device=device)
+        omega = torch.tensor(params.omega, dtype=torch.float32, device=device)
+        alpha = torch.tensor(params.alpha, dtype=torch.float32, device=device)
+        beta = torch.tensor(params.beta, dtype=torch.float32, device=device)
+        init_var = torch.tensor(params.init_var, dtype=torch.float32, device=device)
+        chol_t = torch.tensor(chol_corr.T, dtype=shock_dtype, device=device)
+        w = torch.tensor(weights, dtype=torch.float32, device=device)
+
+        term_list: list[torch.Tensor] = []
+        mdd_list: list[torch.Tensor] = []
+        asset_term_list: list[torch.Tensor] = []
+
+        for start in range(0, n_paths, chunk_size):
+            bs = min(chunk_size, n_paths - start)
+            h = init_var.unsqueeze(0).expand(bs, n_assets).clone()
+            log_wealth = torch.zeros(bs, dtype=torch.float32, device=device)
+            running_max = torch.ones(bs, dtype=torch.float32, device=device)
+            min_dd = torch.zeros(bs, dtype=torch.float32, device=device)
+            asset_cum_log = torch.zeros((bs, n_assets), dtype=torch.float32, device=device)
+
+            # Pre-sample all chi-square tail scalars on GPU in one vectorized call
+            chi2_all = gamma_dist.sample((horizon_days, bs, 1)).clamp_(min=1e-4)
+            t_scale_all = torch.sqrt((nu - 2.0) / chi2_all)
+
+            for day in range(horizon_days):
+                z = torch.randn((bs, n_assets), generator=gen, device=device, dtype=shock_dtype)
+                eps = torch.matmul(z, chol_t).float() * t_scale_all[day]
+                sigma = torch.sqrt(h.clamp_(min=1e-10))
+                shock = sigma * eps
+                r_log = torch.clamp(mu - 0.5 * h + shock, min=-0.85, max=0.85)
+                h = torch.clamp(omega + alpha * (shock * shock) + beta * h, min=1e-10, max=0.25)
+
+                asset_cum_log.add_(r_log)
+                port_daily = torch.matmul(torch.expm1(r_log), w)
+                log_wealth.add_(torch.log1p(torch.clamp(port_daily, min=-0.95, max=5.0)))
+                wealth = torch.exp(log_wealth)
+                running_max = torch.maximum(running_max, wealth)
+                dd = (wealth - running_max) / running_max
+                min_dd = torch.minimum(min_dd, dd)
+
+            term_list.append(torch.expm1(log_wealth))
+            mdd_list.append(min_dd)
+            asset_term_list.append(torch.expm1(torch.clamp(asset_cum_log, min=-5.0, max=5.0)))
+
+        term_all = torch.cat(term_list, dim=0)
+        mdd_all = torch.cat(mdd_list, dim=0)
+        asset_all = torch.cat(asset_term_list, dim=0)
+
+        if is_cuda:
+            torch.cuda.synchronize(device)
+            peak_vram_mb = torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0)
+        else:
+            peak_vram_mb = 0.0
+
+        term_np = term_all.cpu().numpy()
+        mdd_np = mdd_all.cpu().numpy()
+        asset_np = asset_all.cpu().numpy()
+
+    if is_cuda:
+        del mu, omega, alpha, beta, init_var, chol_t, w, term_all, mdd_all, asset_all
+        torch.cuda.empty_cache()
+
+    return term_np, mdd_np, asset_np, peak_vram_mb
+
+
+def simulate_garch_t_mc(
+    params: GarchTParams,
+    *,
+    weights: list[float] | None = None,
+    n_paths: int = 100_000,
+    horizon_days: int = TRADING_DAYS,
+    backend: BackendType = "auto",
+    precision: PrecisionType = "fp32",
+    seed: int = 42,
+    chunk_size: int = 50_000,
+) -> MonteCarloResult:
+    """Run institutional Multivariate Student-t + GARCH(1,1) Monte Carlo portfolio risk simulation."""
+    n_assets = len(params.tickers)
+    if n_assets == 0:
+        raise ValueError("GarchTParams.tickers cannot be empty")
+
+    corr_reg = _regularize_cov(params.corr_matrix)
+    # Re-normalize diagonal to 1 after tiny regularization
+    d = np.sqrt(np.diag(corr_reg))
+    corr_reg = corr_reg / np.outer(d, d)
+    chol_corr = np.linalg.cholesky(corr_reg)
+    w = _normalize_weights(n_assets, weights)
+
+    resolved_backend, device_name = _resolve_backend(backend)
+    actual_precision = precision if resolved_backend == "torch_cuda" else "fp32"
+
+    t0 = time.perf_counter()
+    peak_vram_mb = 0.0
+    if resolved_backend == "numpy":
+        term_np, mdd_np, asset_np = _simulate_garch_t_numpy(
+            params, chol_corr, w, n_paths, horizon_days, seed, chunk_size=min(chunk_size, 20_000)
+        )
+    else:
+        device_str = "cuda" if resolved_backend == "torch_cuda" else "cpu"
+        term_np, mdd_np, asset_np, peak_vram_mb = _simulate_garch_t_torch(
+            params, chol_corr, w, n_paths, horizon_days, seed, device_str, actual_precision, chunk_size=chunk_size
+        )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    return _summarize_paths(
+        term_np,
+        mdd_np,
+        tickers=list(params.tickers),
+        weights=w,
+        backend_used=resolved_backend,
+        device_name=device_name,
+        precision=actual_precision,
+        horizon_days=horizon_days,
+        elapsed_ms=elapsed_ms,
+        peak_vram_mb=peak_vram_mb,
+        model_type="garch_t",
+        student_df=params.student_df,
+        asset_terminal_returns=asset_np,
     )
 
 
