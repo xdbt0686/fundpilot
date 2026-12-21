@@ -43,6 +43,7 @@ from fundpilot.config import (
 from fundpilot.data.price_provider import fetch_ohlcv_bars
 from fundpilot.db.repository import FundPilotRepository
 from fundpilot.db.session import DatabaseManager, get_db_manager
+from fundpilot.infra.event_bus import BaseEventBus, create_event_bus
 from fundpilot.llm.client import ask_llm, stream_llm, strip_meta_commentary
 from fundpilot.llm.prompts import build_recommend_prompt, get_recommend_system
 from fundpilot.ml.router import Router
@@ -83,11 +84,13 @@ def create_app(
     db_manager: DatabaseManager | None = None,
     retriever: HybridRetriever | None = None,
     semantic_cache: SemanticCache | None = None,
+    event_bus: BaseEventBus | None = None,
 ) -> FastAPI:
     """Create and configure the FundPilot FastAPI application."""
     manager = process_manager or MonitorProcessManager()
     db = db_manager or get_db_manager()
     repo = FundPilotRepository(db)
+    bus = event_bus or create_event_bus()
     rag_retriever = retriever
     sem_cache = semantic_cache
 
@@ -110,6 +113,7 @@ def create_app(
             yield
         finally:
             manager.shutdown()
+            await bus.close()
             await db.close()
 
     application = FastAPI(
@@ -121,6 +125,7 @@ def create_app(
     application.state.monitor_manager = manager
     application.state.db = db
     application.state.repo = repo
+    application.state.event_bus = bus
 
     if FRONTEND_DIR.exists():
         application.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
@@ -136,7 +141,12 @@ def create_app(
 
     @application.get("/api/health")
     async def health():
-        return {"status": "ok", "version": __version__, "ts": utc_now_iso()}
+        return {
+            "status": "ok",
+            "version": __version__,
+            "event_bus": bus.backend_name,
+            "ts": utc_now_iso(),
+        }
 
     # ── Watchlist, settings, snapshot, alerts ─────────────────────────────────
 
@@ -178,6 +188,8 @@ def create_app(
                 poll_once, watchlist, persist_cache=True, persist_snapshot=True
             )
             await repo.save_poll_snapshot(snapshot)
+            await bus.cache_snapshot(snapshot)
+            await bus.publish("snapshot", snapshot)
             # Invalidate semantic cache so subsequent Q&A reflects freshly polled prices
             _get_cache().clear()
             return snapshot
@@ -747,7 +759,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(500, str(exc)) from exc
 
-    # ── Smart WebSocket Push ──────────────────────────────────────────────────
+    # ── Event-Driven WebSocket Push (EventBus + File Fallback) ───────────────
 
     @application.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket):
@@ -755,29 +767,49 @@ def create_app(
         last_mtime: float | None = -1.0
         last_status: dict[str, Any] | None = None
 
-        try:
-            while True:
-                mtime = _snapshot_mtime()
-                status = manager.status()
+        async with bus.subscribe() as event_queue:
+            try:
+                while True:
+                    pushed_from_bus = False
+                    try:
+                        ev = await asyncio.wait_for(event_queue.get(), timeout=3.0)
+                        if ev.get("type") == "snapshot":
+                            await ws.send_json(
+                                {
+                                    "type": "tick",
+                                    "snapshot": ev.get("payload", {}),
+                                    "monitor": manager.status(),
+                                    "ts": utc_now_iso(),
+                                }
+                            )
+                            last_mtime = _snapshot_mtime()
+                            last_status = manager.status()
+                            pushed_from_bus = True
+                    except TimeoutError:
+                        pass
 
-                if mtime != last_mtime or status != last_status:
-                    snapshot = load_json(LAST_SNAPSHOT_FILE, {})
-                    await ws.send_json(
-                        {
-                            "type": "tick",
-                            "snapshot": snapshot if isinstance(snapshot, dict) else {},
-                            "monitor": status,
-                            "ts": utc_now_iso(),
-                        }
-                    )
-                    last_mtime = mtime
-                    last_status = status
-                else:
-                    await ws.send_json({"type": "heartbeat", "ts": utc_now_iso()})
+                    if pushed_from_bus:
+                        continue
 
-                await asyncio.sleep(3)
-        except WebSocketDisconnect:
-            pass
+                    mtime = _snapshot_mtime()
+                    status = manager.status()
+                    if mtime != last_mtime or status != last_status:
+                        cached = await bus.get_cached_snapshot()
+                        snapshot = cached if cached is not None else load_json(LAST_SNAPSHOT_FILE, {})
+                        await ws.send_json(
+                            {
+                                "type": "tick",
+                                "snapshot": snapshot if isinstance(snapshot, dict) else {},
+                                "monitor": status,
+                                "ts": utc_now_iso(),
+                            }
+                        )
+                        last_mtime = mtime
+                        last_status = status
+                    else:
+                        await ws.send_json({"type": "heartbeat", "ts": utc_now_iso()})
+            except WebSocketDisconnect:
+                pass
 
     return application
 

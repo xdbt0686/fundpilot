@@ -22,6 +22,7 @@ from fundpilot.config import (
 )
 from fundpilot.db.repository import FundPilotRepository
 from fundpilot.db.session import DatabaseManager, get_db_manager
+from fundpilot.infra.event_bus import create_event_bus
 from fundpilot.monitor.notifier import build_notification_text, notify_user
 from fundpilot.monitor.poller import poll_once
 from fundpilot.rules.trigger_rules import evaluate_triggers
@@ -30,12 +31,35 @@ logger = logging.getLogger(__name__)
 SEP = "─" * 60
 
 
+def poll_with_backoff(
+    watchlist: list[str],
+    *,
+    max_attempts: int = 3,
+    base_delay_sec: float = 1.5,
+) -> dict[str, Any]:
+    """Poll market prices with exponential backoff on transient network failures."""
+    last_exc: Exception | None = None
+    for attempt in range(1, max(1, max_attempts) + 1):
+        try:
+            result = poll_once(watchlist)
+            if result.get("data") or attempt == max_attempts:
+                return result
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("Poll attempt %d/%d failed: %s", attempt, max_attempts, exc)
+        if attempt < max_attempts:
+            time.sleep(base_delay_sec * (2 ** (attempt - 1)))
+    if last_exc is not None:
+        raise last_exc
+    return {"polled_at": utc_now_iso(), "data": {}}
+
+
 def persist_monitor_cycle(
     current_poll: dict[str, Any],
     events: list[dict[str, Any]],
     db_manager: DatabaseManager | None = None,
 ) -> tuple[int, int]:
-    """Persist polled market snapshots and triggered alerts to SQLAlchemy DB synchronously."""
+    """Persist polled market snapshots & alerts to DB and broadcast over EventBus if configured."""
 
     async def _write() -> tuple[int, int]:
         db = db_manager or get_db_manager()
@@ -43,6 +67,11 @@ def persist_monitor_cycle(
         repo = FundPilotRepository(db)
         snap_n = await repo.save_poll_snapshot(current_poll)
         alert_n = await repo.save_alert_events(events)
+        bus = create_event_bus()
+        if bus.backend_name == "redis":
+            await bus.cache_snapshot(current_poll)
+            await bus.publish("snapshot", current_poll)
+            await bus.close()
         if db_manager is None:
             await db.close()
         return snap_n, alert_n
@@ -175,7 +204,7 @@ def run_monitor_loop(
         logger.info("Polling cycle started at %s", utc_now_iso())
 
         try:
-            current_poll = poll_once(watchlist)
+            current_poll = poll_with_backoff(watchlist)
             last_snapshot = load_json(LAST_SNAPSHOT_FILE, {})
             state = load_json(MONITOR_STATE_FILE, {})
             if not isinstance(state, dict):

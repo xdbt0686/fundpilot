@@ -86,6 +86,12 @@ def get_rag_backend() -> str:
     return os.getenv("FUNDPILOT_RAG_BACKEND", "auto").strip().lower()
 
 
+def get_redis_url() -> str | None:
+    """Optional Redis connection URL (e.g. redis://localhost:6379/0) for Pub/Sub & cache."""
+    raw = os.getenv("FUNDPILOT_REDIS_URL", "").strip()
+    return raw or None
+
+
 # ── Monitor Settings ──────────────────────────────────────────────────────────
 
 class MonitorSettings(BaseModel):

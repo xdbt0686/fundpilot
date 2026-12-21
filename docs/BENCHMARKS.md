@@ -78,3 +78,19 @@
 | v1: Regex Baseline | **80.7%** | 0.8098 | N/A | 0.161 |
 | v2: Char n-gram MLP | **85.5%** | 0.8611 | 20.0% | 0.712 |
 | v3: Semantic AMP + OOD [BAAI/bge-small-zh-v1.5 (cuda)] | **95.2%** | 0.9508 | 70.0% | 5.722 |
+
+## M4 — 3-Layer Agent Guardrail & DAG Concurrency Evaluation
+
+- **Evaluated at (UTC)**: `2026-12-21T15:33:41+00:00`
+- **Stress Benchmark**: 20 adversarial cases (10 bilingual direction contradictions + 10 fabricated `[n]` RAG citations)
+
+### Hallucination & Citation Grounding Ablation
+
+| Architecture | Residual Error Rate | Direction Contradiction Interception | Fabricated Citation Interception | Avg Retries |
+|---|---:|---:|---:|---:|
+| Single-Turn LLM (No Critic) | 100.0% | 0.0% | 0.0% | 0.00 |
+| **3-Layer Orchestrator (+Rule & Citation Critic)** | **0.0%** | **100.0%** | **100.0%** | 1.00 |
+
+### Kahn DAG Layer Parallelism (4 Independent Subtasks)
+
+- **Serial (`max_workers=1`)**: `325.2 ms` → **Parallel (`max_workers=4`)**: `81.5 ms` (**3.99x speedup**)

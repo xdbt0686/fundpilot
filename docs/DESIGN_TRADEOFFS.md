@@ -55,3 +55,13 @@
   2. **Mixed-Precision Split**: Generate correlated Cholesky shocks (`z @ L^T + drift`) in **FP16**, then cast to **FP32** and accumulate wealth in **log-space (`cumsum(log1p(...))` → `exp`)** instead of raw `cumprod`. This achieves **64.8x speedup** over NumPy CPU (`3870 ms → 59.7 ms`) while keeping 100k-path VaR(95%) numerical discrepancy at just **0.14 pp**.
   3. **End-to-End GPU Simplex Sampling**: Efficient Frontier weights are sampled directly on GPU via Dirichlet `-log(U) / sum` without host-to-device copy overhead (`7.83 ms → 0.88 ms`, **8.9x speedup**).
   4. **`torch.profiler` Findings**: Kernel profiling confirms compute is dominated by `ampere_sgemm` (`aten::mm`, 6.25 ms), `aten::add` (5.10 ms), and `expm1` (4.50 ms), with minimal Python/CPU dispatch overhead (< 0.25 ms).
+
+---
+
+## 5. Decoupling Workers & Multi-Instance WebSocket via EventBus (M4)
+
+- **Problem**: Coupling WebSocket pushes to polling a local JSON file (`last_snapshot.json`) breaks horizontal scaling across container replicas and introduces up to 3 s push latency.
+- **Decision**: Introduced `BaseEventBus` (`src/fundpilot/infra/event_bus.py`) with two drop-in implementations:
+  - `RedisEventBus` (`redis.asyncio` Pub/Sub + `SETEX` snapshot cache) when `FUNDPILOT_REDIS_URL` is provided in Docker Compose / production;
+  - `InMemoryEventBus` (`asyncio.Queue` fan-out) as a zero-config local fallback so developers can run `python web_main.py` without standing up Redis.
+- **Resilience**: Added `poll_with_backoff()` exponential retry in the monitoring worker and separated `api` and `worker` containers in `docker-compose.yml` sharing PostgreSQL and Redis.
