@@ -17,6 +17,9 @@ env/
 data/last_snapshot.json
 data/monitor_state.json
 data/price_cache.json
+data/*.db
+data/*.db-wal
+data/*.db-shm
 
 # Secrets & local config
 .env

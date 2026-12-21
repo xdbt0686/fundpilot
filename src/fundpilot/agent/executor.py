@@ -1,14 +1,16 @@
-"""Executor layer: executes planned subtasks in topological order with tool dispatch."""
+"""Executor layer: executes planned subtasks in parallel DAG layers with trace events."""
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Any
 
 from fundpilot.agent.planner import SubTask
-from fundpilot.llm.client import ask_llm
+from fundpilot.llm.client import ask_llm, strip_meta_commentary
 from fundpilot.llm.prompts import (
     build_executor_prompt,
     build_synthesizer_prompt,
@@ -19,6 +21,8 @@ from fundpilot.ml.router import extract_tickers
 
 logger = logging.getLogger(__name__)
 LLMCallable = Callable[[str, str], str]
+StreamLLMCallable = Callable[[str, str], Iterator[str]]
+EventCallback = Callable[[dict[str, Any]], None]
 
 
 @dataclass
@@ -28,6 +32,7 @@ class SubTaskResult:
     tool: str
     tool_output: Any
     interpretation: str
+    duration_ms: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -36,11 +41,19 @@ class SubTaskResult:
             "tool": self.tool,
             "tool_output": self.tool_output,
             "interpretation": self.interpretation,
+            "duration_ms": self.duration_ms,
         }
 
 
-def _topological_order(tasks: list[SubTask]) -> list[SubTask]:
-    """Order subtasks respecting depends_on; gracefully falls back to input order on cycles."""
+def topological_layers(tasks: list[SubTask]) -> list[list[SubTask]]:
+    """Group subtasks into dependency-respecting execution layers via Kahn's algorithm.
+
+    Tasks within the same layer have no mutual dependencies and can execute concurrently.
+    Cyclic or unreferenced tasks fall back cleanly to a trailing layer.
+    """
+    if not tasks:
+        return []
+
     by_id = {t.id: t for t in tasks}
     in_degree: dict[int, int] = {t.id: 0 for t in tasks}
     dependents: dict[int, list[int]] = {t.id: [] for t in tasks}
@@ -51,26 +64,28 @@ def _topological_order(tasks: list[SubTask]) -> list[SubTask]:
                 in_degree[task.id] += 1
                 dependents[dep].append(task.id)
 
-    queue = [t.id for t in tasks if in_degree[t.id] == 0]
-    ordered: list[SubTask] = []
-    seen = set()
+    current_layer = [t.id for t in tasks if in_degree[t.id] == 0]
+    layers: list[list[SubTask]] = []
+    seen: set[int] = set()
 
-    while queue:
-        tid = queue.pop(0)
-        if tid in seen:
-            continue
-        seen.add(tid)
-        ordered.append(by_id[tid])
-        for nxt in dependents[tid]:
-            in_degree[nxt] -= 1
-            if in_degree[nxt] == 0:
-                queue.append(nxt)
+    while current_layer:
+        layer_tasks = [by_id[tid] for tid in current_layer if tid not in seen]
+        if not layer_tasks:
+            break
+        layers.append(layer_tasks)
+        next_layer: list[int] = []
+        for task in layer_tasks:
+            seen.add(task.id)
+            for nxt in dependents[task.id]:
+                in_degree[nxt] -= 1
+                if in_degree[nxt] == 0 and nxt not in seen:
+                    next_layer.append(nxt)
+        current_layer = next_layer
 
-    # Append any cyclic/unresolved items in original order
-    for task in tasks:
-        if task.id not in seen:
-            ordered.append(task)
-    return ordered
+    remaining = [t for t in tasks if t.id not in seen]
+    if remaining:
+        layers.append(remaining)
+    return layers
 
 
 def _resolve_single_ticker(task: SubTask, watchlist: list[str]) -> str:
@@ -159,10 +174,104 @@ def _run_tool(
 
 
 class Executor:
-    """Runs planned subtasks in topological order, caching tool outputs across critic retries."""
+    """Executes DAG layers in parallel, caches non-synthesis results, and emits trace events."""
 
-    def __init__(self, llm_fn: LLMCallable = ask_llm) -> None:
+    def __init__(
+        self,
+        llm_fn: LLMCallable = ask_llm,
+        max_workers: int = 4,
+    ) -> None:
         self._llm = llm_fn
+        self._max_workers = max(1, max_workers)
+
+    def _run_tool_subtask(
+        self,
+        task: SubTask,
+        current_poll: dict[str, Any],
+        watchlist: list[str],
+        lang: str,
+        emit: EventCallback,
+    ) -> tuple[SubTaskResult, Any]:
+        started = time.perf_counter()
+        emit({"type": "subtask_start", "id": task.id, "tool": task.tool, "task": task.task})
+
+        try:
+            tool_output = _run_tool(task, current_poll, watchlist, lang=lang)
+        except Exception as exc:
+            tool_output = {"error": str(exc)}
+
+        try:
+            interp = self._llm(
+                get_executor_system(lang),
+                build_executor_prompt(task.task, task.tool, tool_output, lang=lang),
+            ).strip()
+        except Exception as exc:
+            interp = f"Interpretation failed: {exc}" if lang == "en" else f"解读失败：{exc}"
+
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        result = SubTaskResult(
+            id=task.id,
+            task=task.task,
+            tool=task.tool,
+            tool_output=tool_output,
+            interpretation=interp,
+            duration_ms=elapsed_ms,
+        )
+        emit(
+            {
+                "type": "subtask_done",
+                "id": task.id,
+                "tool": task.tool,
+                "task": task.task,
+                "duration_ms": elapsed_ms,
+                "interpretation": interp,
+            }
+        )
+        return result, tool_output
+
+    def _run_synthesize(
+        self,
+        task: SubTask,
+        question: str,
+        results: dict[int, SubTaskResult],
+        critic_hint: str | None,
+        lang: str,
+        emit: EventCallback,
+        stream_fn: StreamLLMCallable | None,
+        attempt: int,
+    ) -> SubTaskResult:
+        started = time.perf_counter()
+        emit({"type": "synth_start", "id": task.id, "attempt": attempt})
+
+        predecessors = [results[dep].to_dict() for dep in task.depends_on if dep in results]
+        if not predecessors:
+            predecessors = [r.to_dict() for r in results.values() if r.tool != "synthesize"]
+
+        system_prompt = get_synthesizer_system(lang)
+        user_prompt = build_synthesizer_prompt(question, predecessors, lang=lang)
+        if critic_hint:
+            hint_header = (
+                "[Previous verification feedback — fix these issues]"
+                if lang == "en"
+                else "[上一轮审查反馈，请针对性修正]"
+            )
+            user_prompt += f"\n\n{hint_header}\n{critic_hint}"
+
+        try:
+            if stream_fn is not None:
+                chunks: list[str] = []
+                for delta in stream_fn(system_prompt, user_prompt):
+                    chunks.append(delta)
+                    emit({"type": "token", "delta": delta, "attempt": attempt})
+                answer = strip_meta_commentary("".join(chunks).strip())
+            else:
+                answer = self._llm(system_prompt, user_prompt).strip()
+        except Exception as exc:
+            answer = f"Synthesis failed: {exc}" if lang == "en" else f"综合失败：{exc}"
+
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        emit({"type": "synth_done", "id": task.id, "attempt": attempt, "duration_ms": elapsed_ms})
+        return SubTaskResult(task.id, task.task, task.tool, None, answer, duration_ms=elapsed_ms)
 
     def execute(
         self,
@@ -175,58 +284,52 @@ class Executor:
         lang: str = "zh",
         cached_results: dict[int, SubTaskResult] | None = None,
         cached_raw_data: dict[str, Any] | None = None,
+        on_event: EventCallback | None = None,
+        stream_fn: StreamLLMCallable | None = None,
+        attempt: int = 1,
     ) -> dict[str, Any]:
-        ordered_tasks = _topological_order(tasks)
+        emit: EventCallback = on_event or (lambda _ev: None)
+        layers = topological_layers(tasks)
+        ordered_tasks = [t for layer in layers for t in layer]
+
         results: dict[int, SubTaskResult] = dict(cached_results or {})
         raw_data: dict[str, Any] = dict(cached_raw_data or {})
 
-        for task in ordered_tasks:
-            logger.info("Executing subtask [%d] %s: %s", task.id, task.tool, task.task)
+        for layer in layers:
+            tool_tasks = [t for t in layer if t.tool != "synthesize" and t.id not in results]
+            synth_tasks = [t for t in layer if t.tool == "synthesize"]
 
-            if task.tool == "synthesize":
-                predecessors = [
-                    results[dep].to_dict() for dep in task.depends_on if dep in results
-                ]
-                if not predecessors:
-                    predecessors = [r.to_dict() for r in results.values() if r.tool != "synthesize"]
+            if len(tool_tasks) == 1:
+                task = tool_tasks[0]
+                logger.info("Executing subtask [%d] %s: %s", task.id, task.tool, task.task)
+                res, output = self._run_tool_subtask(task, current_poll, watchlist, lang, emit)
+                results[task.id] = res
+                raw_data[f"task_{task.id}_{task.tool}"] = output
+            elif len(tool_tasks) > 1:
+                workers = min(self._max_workers, len(tool_tasks))
+                logger.info(
+                    "Executing DAG layer of %d subtasks in parallel (workers=%d)",
+                    len(tool_tasks),
+                    workers,
+                )
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    future_map = {
+                        pool.submit(
+                            self._run_tool_subtask, task, current_poll, watchlist, lang, emit
+                        ): task
+                        for task in tool_tasks
+                    }
+                    for future in as_completed(future_map):
+                        task = future_map[future]
+                        res, output = future.result()
+                        results[task.id] = res
+                        raw_data[f"task_{task.id}_{task.tool}"] = output
 
-                user_prompt = build_synthesizer_prompt(question, predecessors, lang=lang)
-                if critic_hint:
-                    hint_header = (
-                        "[Previous verification feedback — fix these issues]"
-                        if lang == "en"
-                        else "[上一轮审查反馈，请针对性修正]"
-                    )
-                    user_prompt += f"\n\n{hint_header}\n{critic_hint}"
-
-                try:
-                    answer = self._llm(get_synthesizer_system(lang), user_prompt).strip()
-                except Exception as exc:
-                    answer = f"Synthesis failed: {exc}" if lang == "en" else f"综合失败：{exc}"
-
-                results[task.id] = SubTaskResult(task.id, task.task, task.tool, None, answer)
-                continue
-
-            # Reuse already-completed non-synthesize tool results on retry cycles
-            if task.id in results:
-                continue
-
-            try:
-                tool_output = _run_tool(task, current_poll, watchlist, lang=lang)
-            except Exception as exc:
-                tool_output = {"error": str(exc)}
-
-            raw_data[f"task_{task.id}_{task.tool}"] = tool_output
-
-            try:
-                interp = self._llm(
-                    get_executor_system(lang),
-                    build_executor_prompt(task.task, task.tool, tool_output, lang=lang),
-                ).strip()
-            except Exception as exc:
-                interp = f"Interpretation failed: {exc}" if lang == "en" else f"解读失败：{exc}"
-
-            results[task.id] = SubTaskResult(task.id, task.task, task.tool, tool_output, interp)
+            for task in synth_tasks:
+                logger.info("Synthesizing subtask [%d]: %s", task.id, task.task)
+                results[task.id] = self._run_synthesize(
+                    task, question, results, critic_hint, lang, emit, stream_fn, attempt
+                )
 
         final_answer = ""
         for task in reversed(ordered_tasks):
@@ -239,9 +342,11 @@ class Executor:
                 f"**{r.task}**\n{r.interpretation}" for r in results.values() if r.interpretation
             )
 
+        ordered_results = [results[t.id].to_dict() for t in ordered_tasks if t.id in results]
         return {
             "final_answer": final_answer,
-            "subtask_results": [r.to_dict() for r in results.values()],
+            "subtask_results": ordered_results,
             "raw_data": raw_data,
+            "dag_layers": [[t.id for t in layer] for layer in layers],
             "_results_map": results,
         }

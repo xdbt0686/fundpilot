@@ -148,6 +148,8 @@
     aiDot: $("ai-dot"),
     aiStatus: $("ai-status"),
     aiBadge: $("ai-badge"),
+    agentTrace: $("agent-trace"),
+    metricsPill: $("metrics-pill"),
     tableBody: $("table-body"),
     snapshotMeta: $("snapshot-meta"),
     monitorDot: $("monitor-dot"),
@@ -195,6 +197,39 @@
     }
     el.aiBadge.textContent = text;
     el.aiBadge.classList.remove("hidden");
+  }
+
+  function clearTrace() {
+    el.agentTrace.innerHTML = "";
+    el.agentTrace.classList.add("hidden");
+  }
+
+  function upsertTraceChip(key, label, status = "running") {
+    el.agentTrace.classList.remove("hidden");
+    let chip = el.agentTrace.querySelector(`[data-trace-key="${CSS.escape(key)}"]`);
+    if (!chip) {
+      chip = document.createElement("span");
+      chip.dataset.traceKey = key;
+      el.agentTrace.appendChild(chip);
+    }
+    chip.className = `trace-chip ${status}`;
+    chip.textContent = label;
+  }
+
+  async function refreshMetrics() {
+    try {
+      const m = await apiJson("/api/metrics");
+      if (!m || !m.total_runs) return;
+      const parts = [`Runs ${m.total_runs}`];
+      if (m.p95_latency_ms) parts.push(`P95 ${m.p95_latency_ms}ms`);
+      if (m.critic_pass_rate != null) {
+        parts.push(`Critic ${Math.round(m.critic_pass_rate * 100)}%`);
+      }
+      el.metricsPill.textContent = parts.join(" · ");
+      el.metricsPill.classList.remove("hidden");
+    } catch {
+      /* ignore transient metrics fetch failures */
+    }
   }
 
   function setAi(text, statusKey, dotClass = "done", badgeText = "") {
@@ -485,40 +520,110 @@
     };
   }
 
-  /* ── AI & Monitor Actions ────────────────────────────────────────────── */
+  /* ── AI & Monitor Actions (SSE Streaming) ────────────────────────────── */
   async function askAI() {
     const question = el.questionInput.value.trim();
     if (!question) return;
 
     setBusy(true);
+    clearTrace();
     el.aiDot.className = "ai-dot busy";
     el.aiStatus.textContent = t("asking");
-    el.aiOutput.textContent = t("asking");
-    setAiBadge(state.askMode === "agent" ? "3-Layer" : "Router");
+    el.aiOutput.textContent = "";
+    setAiBadge(state.askMode === "agent" ? "3-Layer SSE" : "Router SSE");
     setStatus(t("asking"));
 
+    let streamedText = "";
+    let currentAttempt = 1;
+    let finalPayload = null;
+
     try {
-      const data = await apiJson("/api/ask", {
+      const res = await fetch("/api/ask/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ question, lang: state.lang, mode: state.askMode }),
       });
-
-      let badge = "";
-      let output = data.ai_text || "(no response)";
-      if (data.mode === "agent") {
-        const passed = data.critic_passed ? "PASS" : "WARN";
-        badge = `Agent · ${data.attempts || 1}r · ${passed}`;
-        if (Array.isArray(data.plan) && data.plan.length) {
-          output += `\n\n── Plan ──\n${data.plan.join("\n")}`;
-        }
-      } else if (data.intent) {
-        badge = `intent:${data.intent}`;
+      if (!res.ok || !res.body) {
+        throw new Error(`HTTP ${res.status}`);
       }
 
-      setAi(output, "ask_done", "done", badge);
-      if (data.snapshot) renderTable(data.snapshot);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const frames = buffer.split("\n\n");
+        buffer = frames.pop() || "";
+
+        for (const frame of frames) {
+          const line = frame.trim();
+          if (!line.startsWith("data:")) continue;
+          let ev;
+          try {
+            ev = JSON.parse(line.slice(5).trim());
+          } catch {
+            continue;
+          }
+
+          if (ev.type === "route") {
+            upsertTraceChip("route", `intent:${ev.intent}`, "done");
+          } else if (ev.type === "plan_start") {
+            upsertTraceChip("plan", "Planner…", "running");
+          } else if (ev.type === "plan") {
+            const layers = Array.isArray(ev.layers) ? ev.layers.length : 1;
+            upsertTraceChip("plan", `Plan ${(ev.plan || []).length}t/${layers}L`, "done");
+          } else if (ev.type === "subtask_start") {
+            upsertTraceChip(`sub-${ev.id}`, `[${ev.id}] ${ev.tool}…`, "running");
+          } else if (ev.type === "subtask_done") {
+            upsertTraceChip(`sub-${ev.id}`, `[${ev.id}] ${ev.tool} ${ev.duration_ms}ms`, "done");
+          } else if (ev.type === "synth_start") {
+            if (ev.attempt && ev.attempt !== currentAttempt) {
+              currentAttempt = ev.attempt;
+              streamedText = "";
+              el.aiOutput.textContent = "";
+            }
+            upsertTraceChip("synth", `Synthesize #${ev.attempt || 1}…`, "running");
+          } else if (ev.type === "synth_done") {
+            upsertTraceChip("synth", `Synthesize ${ev.duration_ms}ms`, "done");
+          } else if (ev.type === "token") {
+            streamedText += ev.delta || "";
+            el.aiOutput.textContent = streamedText;
+            state.aiHasContent = true;
+          } else if (ev.type === "critic") {
+            upsertTraceChip(
+              `critic-${ev.attempt}`,
+              ev.valid ? `Critic #${ev.attempt} PASS` : `Critic #${ev.attempt} RETRY`,
+              ev.valid ? "done" : "warn"
+            );
+          } else if (ev.type === "error") {
+            throw new Error(ev.message || "stream error");
+          } else if (ev.type === "done") {
+            finalPayload = ev;
+          }
+        }
+      }
+
+      if (finalPayload) {
+        let badge = "";
+        let output = finalPayload.ai_text || streamedText || "(no response)";
+        if (finalPayload.mode === "agent") {
+          const passed = finalPayload.critic_passed ? "PASS" : "WARN";
+          badge = `Agent · ${finalPayload.attempts || 1}r · ${passed} · ${finalPayload.latency_ms}ms`;
+        } else {
+          badge = `intent:${finalPayload.intent || "ask"} · ${finalPayload.latency_ms}ms`;
+        }
+        setAi(output, "ask_done", "done", badge);
+        if (finalPayload.snapshot) renderTable(finalPayload.snapshot);
+      } else {
+        setAi(streamedText || "(no response)", "ask_done", "done");
+      }
+
       setStatus(t("ask_done"));
+      refreshMetrics();
     } catch (err) {
       setAi(`${t("ask_fail")}: ${err.message}`, "ask_fail", "error");
       setStatus(t("ask_fail"));
@@ -704,5 +809,6 @@
   setInterval(tickClock, 1000);
   connectWS();
   fetchAlerts();
+  refreshMetrics();
   setInterval(fetchAlerts, 10000);
 })();

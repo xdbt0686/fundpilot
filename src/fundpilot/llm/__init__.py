@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fundpilot.llm.client import ask_llm, strip_meta_commentary
+from fundpilot.llm.client import ask_llm, stream_llm, strip_meta_commentary
 from fundpilot.llm.prompts import (
     COMPARE_SYSTEM,
     OVERLAP_SYSTEM,
@@ -48,5 +48,6 @@ __all__ = [
     "get_planner_system",
     "get_recommend_system",
     "get_synthesizer_system",
+    "stream_llm",
     "strip_meta_commentary",
 ]

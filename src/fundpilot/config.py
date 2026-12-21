@@ -37,8 +37,18 @@ LAST_SNAPSHOT_FILE: Path = DATA_DIR / "last_snapshot.json"
 PRICE_CACHE_FILE: Path = DATA_DIR / "price_cache.json"
 MONITOR_STATE_FILE: Path = DATA_DIR / "monitor_state.json"
 MONITOR_SETTINGS_FILE: Path = DATA_DIR / "monitor_settings.json"
+DATABASE_FILE: Path = DATA_DIR / "fundpilot.db"
 
 DEFAULT_WATCHLIST: list[str] = ["VUAG", "CSP1", "SWDA", "HMWS", "VWRP", "VWRL"]
+
+
+def get_database_url() -> str:
+    """Return SQLAlchemy async database URL (defaults to local SQLite; supports PostgreSQL)."""
+    env_url = os.getenv("FUNDPILOT_DATABASE_URL", "").strip()
+    if env_url:
+        return env_url
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    return f"sqlite+aiosqlite:///{DATABASE_FILE.as_posix()}"
 
 # ── LLM Configuration ─────────────────────────────────────────────────────────
 

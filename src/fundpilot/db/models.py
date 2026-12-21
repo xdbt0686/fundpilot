@@ -1,0 +1,86 @@
+"""SQLAlchemy 2.0 ORM models for market snapshots, alerts, agent runs, and holdings."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from sqlalchemy import Boolean, DateTime, Float, Index, Integer, String, Text
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class PriceSnapshot(Base):
+    """Persisted market price observation for historical analytics & auditing."""
+
+    __tablename__ = "price_snapshots"
+    __table_args__ = (Index("ix_price_snapshots_ticker_polled", "ticker", "polled_at"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    polled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now, index=True)
+    ticker: Mapped[str] = mapped_column(String(32), index=True)
+    symbol: Mapped[str] = mapped_column(String(32), default="")
+    asset_type: Mapped[str] = mapped_column(String(24), default="unknown")
+    latest_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    previous_close: Mapped[float | None] = mapped_column(Float, nullable=True)
+    daily_change_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    week_change_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    month_change_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    vs_ma20_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    volume: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    volume_ratio: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class AlertRecord(Base):
+    """Persisted trigger alert event emitted during monitoring or inspection."""
+
+    __tablename__ = "alert_records"
+    __table_args__ = (Index("ix_alert_records_created_ticker", "created_at", "ticker"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now, index=True)
+    event_type: Mapped[str] = mapped_column(String(48), index=True)
+    severity: Mapped[str] = mapped_column(String(16), default="info")
+    ticker: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    title: Mapped[str] = mapped_column(String(200), default="")
+    message: Mapped[str] = mapped_column(Text, default="")
+    extra_json: Mapped[str] = mapped_column(Text, default="{}")
+
+
+class AgentRun(Base):
+    """Observability trace for every Fast Router or 3-Layer Agent invocation."""
+
+    __tablename__ = "agent_runs"
+    __table_args__ = (Index("ix_agent_runs_created_mode", "created_at", "mode"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now, index=True)
+    mode: Mapped[str] = mapped_column(String(24), default="fast")
+    lang: Mapped[str] = mapped_column(String(8), default="zh")
+    question: Mapped[str] = mapped_column(Text)
+    intent: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    plan_json: Mapped[str] = mapped_column(Text, default="[]")
+    final_answer: Mapped[str] = mapped_column(Text, default="")
+    attempts: Mapped[int] = mapped_column(Integer, default=1)
+    critic_passed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class PortfolioHolding(Base):
+    """User portfolio position for real PnL, weight, and Monte Carlo risk analysis."""
+
+    __tablename__ = "portfolio_holdings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ticker: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    shares: Mapped[float] = mapped_column(Float, default=0.0)
+    avg_cost: Mapped[float] = mapped_column(Float, default=0.0)
+    currency: Mapped[str] = mapped_column(String(8), default="GBP")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now)

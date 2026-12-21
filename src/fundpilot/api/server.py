@@ -1,16 +1,19 @@
-"""FundPilot FastAPI backend — REST API + smart WebSocket push + static frontend."""
+"""FundPilot FastAPI backend — REST + SSE Streaming Agent + WebSocket + Observability."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
+import time
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from fundpilot import __version__
@@ -29,7 +32,9 @@ from fundpilot.config import (
     utc_now_iso,
 )
 from fundpilot.data.price_provider import fetch_ohlcv_bars
-from fundpilot.llm.client import ask_llm
+from fundpilot.db.repository import FundPilotRepository
+from fundpilot.db.session import DatabaseManager, get_db_manager
+from fundpilot.llm.client import ask_llm, stream_llm, strip_meta_commentary
 from fundpilot.llm.prompts import build_recommend_prompt, get_recommend_system
 from fundpilot.ml.router import Router
 from fundpilot.monitor.poller import get_fresh_or_poll, poll_once
@@ -46,14 +51,27 @@ def _snapshot_mtime() -> float | None:
         return None
 
 
-def create_app(process_manager: MonitorProcessManager | None = None) -> FastAPI:
+def _sse_format(event: dict[str, Any]) -> str:
+    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+
+def create_app(
+    process_manager: MonitorProcessManager | None = None,
+    db_manager: DatabaseManager | None = None,
+) -> FastAPI:
     """Create and configure the FundPilot FastAPI application."""
     manager = process_manager or MonitorProcessManager()
+    db = db_manager or get_db_manager()
+    repo = FundPilotRepository(db)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        yield
-        manager.shutdown()
+        await db.init_db()
+        try:
+            yield
+        finally:
+            manager.shutdown()
+            await db.close()
 
     application = FastAPI(
         title="FundPilot API",
@@ -62,6 +80,8 @@ def create_app(process_manager: MonitorProcessManager | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     application.state.monitor_manager = manager
+    application.state.db = db
+    application.state.repo = repo
 
     if FRONTEND_DIR.exists():
         application.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
@@ -101,6 +121,7 @@ def create_app(process_manager: MonitorProcessManager | None = None) -> FastAPI:
             snapshot = await asyncio.to_thread(
                 poll_once, watchlist, persist_cache=True, persist_snapshot=True
             )
+            await repo.save_poll_snapshot(snapshot)
             return snapshot
         except Exception as exc:
             logger.exception("Refresh snapshot failed")
@@ -124,13 +145,38 @@ def create_app(process_manager: MonitorProcessManager | None = None) -> FastAPI:
             logger.warning("Alert evaluation error: %s", exc)
             return {"events": [], "error": str(exc)}
 
-    # ── AI Actions ────────────────────────────────────────────────────────────
+    # ── Observability & Persisted History ─────────────────────────────────────
+
+    @application.get("/api/runs")
+    async def list_runs(limit: int = Query(default=20, ge=1, le=200)):
+        return {"runs": await repo.list_agent_runs(limit=limit)}
+
+    @application.get("/api/metrics")
+    async def get_metrics():
+        return await repo.get_observability_metrics()
+
+    @application.get("/api/alerts/history")
+    async def list_alert_history(limit: int = Query(default=50, ge=1, le=500)):
+        return {"alerts": await repo.list_recent_alerts(limit=limit)}
+
+    @application.get("/api/snapshots/history/{ticker}")
+    async def list_snapshot_history(
+        ticker: str,
+        limit: int = Query(default=100, ge=1, le=1000),
+    ):
+        return {
+            "ticker": ticker.upper(),
+            "history": await repo.get_price_history(ticker.upper(), limit=limit),
+        }
+
+    # ── AI Actions (Blocking + SSE Streaming) ─────────────────────────────────
 
     @application.post("/api/ask")
     async def ask_ai(req: AskRequest):
         question = req.question.strip()
         if not question:
             raise HTTPException(400, "question cannot be empty")
+        started = time.perf_counter()
         try:
             watchlist = load_watchlist()
 
@@ -147,6 +193,7 @@ def create_app(process_manager: MonitorProcessManager | None = None) -> FastAPI:
                         "mode": "agent",
                         "ai_text": result.get("final_answer") or "（无回答）",
                         "plan": result.get("plan", []),
+                        "dag_layers": result.get("dag_layers", []),
                         "attempts": result.get("attempts", 1),
                         "critic_passed": result.get("critic_passed", False),
                         "snapshot": poll,
@@ -166,12 +213,159 @@ def create_app(process_manager: MonitorProcessManager | None = None) -> FastAPI:
                     "snapshot": poll,
                 }
 
-            return await asyncio.to_thread(_run)
+            payload = await asyncio.to_thread(_run)
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            payload["latency_ms"] = latency_ms
+
+            await repo.record_agent_run(
+                mode=payload["mode"],
+                lang=req.lang,
+                question=question,
+                final_answer=payload["ai_text"],
+                latency_ms=latency_ms,
+                intent=payload.get("intent"),
+                plan=payload.get("plan"),
+                attempts=int(payload.get("attempts", 1)),
+                critic_passed=payload.get("critic_passed"),
+            )
+            return payload
         except HTTPException:
             raise
         except Exception as exc:
             logger.exception("/api/ask failed")
+            await repo.record_agent_run(
+                mode=req.mode,
+                lang=req.lang,
+                question=question,
+                final_answer="",
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                error=str(exc),
+            )
             raise HTTPException(500, str(exc)) from exc
+
+    @application.post("/api/ask/stream")
+    async def ask_ai_stream(req: AskRequest):
+        """Stream live agent trace events and token deltas over Server-Sent Events (SSE)."""
+        question = req.question.strip()
+        if not question:
+            raise HTTPException(400, "question cannot be empty")
+
+        async def _event_generator() -> AsyncIterator[str]:
+            loop = asyncio.get_running_loop()
+            queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+            started = time.perf_counter()
+            watchlist = load_watchlist()
+
+            def _push(event: dict[str, Any]) -> None:
+                loop.call_soon_threadsafe(queue.put_nowait, event)
+
+            def _worker() -> dict[str, Any]:
+                poll = get_fresh_or_poll(watchlist, force=req.force_refresh)
+                if req.mode == "agent":
+                    result = Orchestrator().run(
+                        question=question,
+                        current_poll=poll,
+                        watchlist=watchlist,
+                        lang=req.lang,
+                        on_event=_push,
+                        stream_fn=stream_llm,
+                    )
+                    return {
+                        "mode": "agent",
+                        "ai_text": result.get("final_answer") or "（无回答）",
+                        "plan": result.get("plan", []),
+                        "dag_layers": result.get("dag_layers", []),
+                        "attempts": result.get("attempts", 1),
+                        "critic_passed": result.get("critic_passed", False),
+                        "snapshot": poll,
+                    }
+
+                route = Router(watchlist).route(question, poll)
+                _push(
+                    {
+                        "type": "route",
+                        "intent": route.get("intent", "ask"),
+                        "tickers": route.get("tickers", []),
+                    }
+                )
+                agent = EventAgent()
+                chunks: list[str] = []
+                for delta in agent.stream_user_question(
+                    user_question=question,
+                    current_poll=poll,
+                    extra_context=route.get("extra_context"),
+                    lang=req.lang,
+                ):
+                    chunks.append(delta)
+                    _push({"type": "token", "delta": delta})
+
+                final_text = strip_meta_commentary("".join(chunks).strip()) or "（无回答）"
+                return {
+                    "mode": "fast",
+                    "intent": route.get("intent", "ask"),
+                    "ai_text": final_text,
+                    "snapshot": poll,
+                }
+
+            result_holder: dict[str, Any] = {}
+            error_holder: dict[str, str] = {}
+
+            async def _run_worker() -> None:
+                try:
+                    result_holder["payload"] = await asyncio.to_thread(_worker)
+                except Exception as exc:
+                    logger.exception("/api/ask/stream failed")
+                    error_holder["error"] = str(exc)
+                    _push({"type": "error", "message": str(exc)})
+                finally:
+                    loop.call_soon_threadsafe(queue.put_nowait, None)
+
+            worker_task = asyncio.create_task(_run_worker())
+
+            try:
+                while True:
+                    event = await queue.get()
+                    if event is None:
+                        break
+                    yield _sse_format(event)
+            finally:
+                await worker_task
+
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            if "payload" in result_holder:
+                payload = result_holder["payload"]
+                payload["latency_ms"] = latency_ms
+                await repo.record_agent_run(
+                    mode=payload["mode"],
+                    lang=req.lang,
+                    question=question,
+                    final_answer=payload["ai_text"],
+                    latency_ms=latency_ms,
+                    intent=payload.get("intent"),
+                    plan=payload.get("plan"),
+                    attempts=int(payload.get("attempts", 1)),
+                    critic_passed=payload.get("critic_passed"),
+                )
+                yield _sse_format({"type": "done", **payload})
+            elif "error" in error_holder:
+                await repo.record_agent_run(
+                    mode=req.mode,
+                    lang=req.lang,
+                    question=question,
+                    final_answer="",
+                    latency_ms=latency_ms,
+                    error=error_holder["error"],
+                )
+
+        return StreamingResponse(
+            _event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     @application.post("/api/inspect")
     async def inspect_ai(req: InspectRequest):
@@ -199,7 +393,10 @@ def create_app(process_manager: MonitorProcessManager | None = None) -> FastAPI:
                     "alerts": triggers,
                 }
 
-            return await asyncio.to_thread(_run)
+            payload = await asyncio.to_thread(_run)
+            await repo.save_poll_snapshot(payload["snapshot"])
+            await repo.save_alert_events(payload["alerts"].get("events", []))
+            return payload
         except Exception as exc:
             logger.exception("/api/inspect failed")
             raise HTTPException(500, str(exc)) from exc
