@@ -7,6 +7,8 @@ import time
 from typing import Any
 from unittest.mock import MagicMock
 
+from pydantic import BaseModel, Field
+
 from fundpilot.agent.tools import (
     ToolContext,
     ToolPermission,
@@ -17,7 +19,6 @@ from fundpilot.agent.tools import (
     sanitize_untrusted_text,
 )
 from fundpilot.llm.provider import OpenAICompatibleProvider, TokenUsage
-from pydantic import BaseModel, Field
 
 
 class _FakeHTTPResponse:

@@ -7,6 +7,7 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 from fastapi.testclient import TestClient
+
 from fundpilot.api.server import create_app
 from fundpilot.db.session import DatabaseManager
 from fundpilot.ml.semantic_classifier import SemanticIntentClassifier

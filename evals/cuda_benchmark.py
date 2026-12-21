@@ -27,13 +27,13 @@ SRC_DIR = ROOT_DIR / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from fundpilot.quant.monte_carlo import (  # noqa: E402
+from fundpilot.quant.monte_carlo import (
     profile_cuda_monte_carlo,
     simulate_efficient_frontier,
     simulate_garch_t_mc,
     simulate_portfolio_mc,
 )
-from fundpilot.quant.risk_models import GarchTParams  # noqa: E402
+from fundpilot.quant.risk_models import GarchTParams
 
 
 def _make_realistic_garch_params(

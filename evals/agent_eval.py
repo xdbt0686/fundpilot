@@ -24,10 +24,10 @@ SRC_DIR = ROOT_DIR / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from fundpilot.agent.critic import check_citations, rule_based_check  # noqa: E402
-from fundpilot.agent.executor import Executor  # noqa: E402
-from fundpilot.agent.orchestrator import Orchestrator  # noqa: E402
-from fundpilot.agent.planner import SubTask  # noqa: E402
+from fundpilot.agent.critic import check_citations, rule_based_check
+from fundpilot.agent.executor import Executor
+from fundpilot.agent.orchestrator import Orchestrator
+from fundpilot.agent.planner import SubTask
 
 # 20 deterministic stress scenarios simulating common LLM failure modes on market & RAG outputs
 STRESS_CASES: list[dict[str, Any]] = [

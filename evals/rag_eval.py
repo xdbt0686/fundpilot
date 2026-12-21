@@ -27,12 +27,12 @@ SRC_DIR = ROOT_DIR / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from fundpilot.rag.chunker import SourceDocument  # noqa: E402
-from fundpilot.rag.embedder import create_embedder  # noqa: E402
-from fundpilot.rag.ingest import build_etf_profile_documents  # noqa: E402
-from fundpilot.rag.reranker import create_reranker  # noqa: E402
-from fundpilot.rag.retriever import HybridRetriever, RetrievalMode  # noqa: E402
-from fundpilot.rag.vector_store import FaissVectorStore, NumpyVectorStore  # noqa: E402
+from fundpilot.rag.chunker import SourceDocument
+from fundpilot.rag.embedder import create_embedder
+from fundpilot.rag.ingest import build_etf_profile_documents
+from fundpilot.rag.reranker import create_reranker
+from fundpilot.rag.retriever import HybridRetriever, RetrievalMode
+from fundpilot.rag.vector_store import FaissVectorStore, NumpyVectorStore
 
 MODES: tuple[RetrievalMode, ...] = ("bm25", "dense", "hybrid", "hybrid_rerank")
 

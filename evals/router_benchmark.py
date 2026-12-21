@@ -20,8 +20,8 @@ SRC_DIR = ROOT_DIR / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from fundpilot.ml.dataset_gen import build_stratified_splits  # noqa: E402
-from fundpilot.ml.model import (  # noqa: E402
+from fundpilot.ml.dataset_gen import build_stratified_splits
+from fundpilot.ml.model import (
     DEFAULT_EMBED_DIM,
     DEFAULT_HIDDEN_DIM,
     DEFAULT_NGRAM_SIZES,
@@ -31,9 +31,9 @@ from fundpilot.ml.model import (  # noqa: E402
     create_intent_mlp,
     encode_ngrams,
 )
-from fundpilot.ml.router import rule_based_intent  # noqa: E402
-from fundpilot.ml.semantic_classifier import SemanticIntentClassifier  # noqa: E402
-from fundpilot.rag.embedder import create_embedder  # noqa: E402
+from fundpilot.ml.router import rule_based_intent
+from fundpilot.ml.semantic_classifier import SemanticIntentClassifier
+from fundpilot.rag.embedder import create_embedder
 
 OOD_INTENT_QUERIES: list[str] = [
     "帮我写一首关于春天的五言绝句",

@@ -6,6 +6,8 @@ import json
 from collections.abc import Iterator
 from typing import Any
 
+from pydantic import BaseModel, Field
+
 from fundpilot.agent.runtime import AgentRuntime
 from fundpilot.agent.state import AgentState, AgentStatus
 from fundpilot.agent.tools import (
@@ -16,7 +18,6 @@ from fundpilot.agent.tools import (
     build_default_registry,
 )
 from fundpilot.llm.provider import BaseLLMProvider, LLMResponse, TokenUsage, ToolCallRequest
-from pydantic import BaseModel, Field
 
 
 class _ScriptedProvider(BaseLLMProvider):

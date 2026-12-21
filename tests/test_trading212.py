@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pandas as pd
 from fastapi.testclient import TestClient
+
 from fundpilot.api.server import create_app
 from fundpilot.data.price_provider import resolve_symbol
 from fundpilot.data.static_provider import clear_profile_cache, get_etf_profile

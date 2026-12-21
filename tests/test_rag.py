@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+
 from fundpilot.agent.critic import check_citations
 from fundpilot.api.server import create_app
 from fundpilot.db.session import DatabaseManager
@@ -195,6 +196,7 @@ def test_rag_ablation_eval_runs_cleanly():
 
 def test_vector_store_save_load_and_filtered_search(tmp_path: Path):
     import numpy as np
+
     from fundpilot.rag.vector_store import create_vector_store
 
     store = create_vector_store(dim=4, prefer_faiss=True)
