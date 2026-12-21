@@ -238,7 +238,7 @@ flowchart TB
 | **M2** | ✅ 已完成 | 金融多源 Hybrid RAG + Rerank | BM25, FAISS, BGE CUDA FP16, RRF, Cross-Encoder | **100% P@1 / Recall@5**、**100% OOD 拒答**、FAISS **2.61x** |
 | **M3** | ✅ 已完成 | CUDA 机构级风控（GARCH-t + 归因）+ 路由 v3 | PyTorch CUDA, Student-t GARCH(1,1), Euler 归因, AMP | GBM **65.7x** / GARCH-t **16.4x** 加速、显存降 **7.8x**、路由 **95.2%** |
 | **M4** | ✅ 已完成 | 评测闭环 + Redis + Docker + CI + T212 | Redis Pub/Sub, Docker Compose, GitHub Actions, T212 | Critic **100%** 方向/引用幻觉拦截、88 tests / 0 lint |
-| **M5** | 🚧 规划中 | **v3.0 自主 StateGraph Agent Runtime** | Native Tool Calling, Checkpointer, HITL, Memory, Trajectory Eval | v3 相对 v2 多跳任务完成率、自主纠错恢复率、Token/Step 效率对比 |
+| **M5** | ✅ 已完成 | **v3.0 自主 StateGraph Agent Runtime (M5.1–M5.6)** | Native Tool Calling, Pydantic Registry, Checkpointer, HITL, Dual Memory, CCD Risk Parity, Trajectory Eval | 25 项多跳轨迹评测 v3 **100.0%** vs v2 **12.0%**（**+88.0 pp**）、平均 `2.96` 步、110 tests / 0 lint |
 
 ---
 

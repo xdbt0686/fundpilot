@@ -50,6 +50,7 @@ jobs:
         run: |
           .venv/bin/python evals/rag_eval.py --backend light
           .venv/bin/python evals/agent_eval.py
+          .venv/bin/python evals/agent_trajectory_eval.py
 
   docker-build:
     name: Verify Docker Build

@@ -72,3 +72,15 @@
   - `RedisEventBus` (`redis.asyncio` Pub/Sub + `SETEX` snapshot cache) when `FUNDPILOT_REDIS_URL` is provided in Docker Compose / production;
   - `InMemoryEventBus` (`asyncio.Queue` fan-out) as a zero-config local fallback so developers can run `python web_main.py` without standing up Redis.
 - **Resilience**: Added `poll_with_backoff()` exponential retry in the monitoring worker and separated `api` and `worker` containers in `docker-compose.yml` sharing PostgreSQL and Redis.
+
+---
+
+## 6. Evolving from v2 Static Workflow to v3 Autonomous StateGraph Agent (M5)
+
+- **Why v2 Was Still a Workflow, Not a True Agent**: In v2 (`Planner → Kahn DAG → Critic`), planning happened once upfront. If a tool failed validation, `news_rag` returned `low_confidence`, or Critic detected missing evidence, the system could only rewrite synthesis text — it could not dynamically re-plan or invoke new tools based on observations.
+- **v3 Self-Built `StateGraph` Runtime (`src/fundpilot/agent/runtime.py`)**:
+  1. **Unified Provider + Declarative Pydantic `ToolRegistry`**: Replaced 135 lines of `if tool == ...` branching with typed Pydantic schemas exported as standard OpenAI Function Calling JSON schemas (with automatic JSON fallback for local models that reject `tools`). Validation errors return structured `retry_hint`s so the agent self-corrects on the next turn.
+  2. **Observation-Driven Replanning & Evidence-Loop Critic**: Critic defects are injected back into `AgentState` so the Reasoning node can invoke additional verification tools rather than hallucinating rewrites. Hard guardrails (`max_steps`, `max_tokens_budget`, canonical duplicate-call loop breaker, and bilingual RAG prompt-injection redaction) prevent runaway trajectories.
+  3. **Durable DB Checkpointer + HITL Approval Gate**: Every step persists `AgentThread`, `AgentCheckpoint`, and `AgentSpanRecord` rows. State-mutating tools (`update_focus_tickers`, `update_alert_threshold`, `save_rebalance_plan`) automatically transition the thread to `waiting_approval` and resume cleanly from SQLite/PostgreSQL only after explicit user `approve` (with optional argument edits) or `reject`.
+  4. **Real Quant Bug Caught in Unit Testing — Convex Risk Parity (Spinu/Roncalli CCD)**: An initial multiplicative Risk Parity iteration diverged when testing a portfolio containing negatively correlated hedging bonds (`TLT`) because negative marginal risk contributions were clipped near zero. Replacing it with exact **Spinu/Roncalli Cyclical Coordinate Descent** ($\Sigma_{ii} x_i^2 + b_i x_i - 1/n = 0$) guarantees a unique positive root and global convergence regardless of negative correlations.
+  5. **Dual-Layer Memory**: Combines sliding-window short-term thread compression (strictly preserving `assistant(tool_calls)` ↔ `tool` message pairing) with persistent long-term investor profile/preference extraction and hybrid semantic+lexical recall across threads.

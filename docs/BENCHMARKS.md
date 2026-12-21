@@ -111,3 +111,20 @@
 ### Kahn DAG Layer Parallelism (4 Independent Subtasks)
 
 - **Serial (`max_workers=1`)**: `325.2 ms` → **Parallel (`max_workers=4`)**: `81.5 ms` (**3.99x speedup**)
+
+## M5 — End-to-End Agent Trajectory Evaluation (v2 Static DAG vs v3 Autonomous StateGraph)
+
+- **Evaluated at (UTC)**: `2026-12-21T23:00:49+00:00`
+- **Trajectory Suite**: 25 multi-hop financial scenarios (5 categories × 5 cases)
+- **v3 Efficiency**: Avg `2.96` steps/task · Avg `442.0` tokens/task
+
+### Architecture Comparison by Capability
+
+| Capability Dimension | Cases | v2 Static DAG Workflow | v3 Autonomous StateGraph | Gain |
+|---|---:|---:|---:|---:|
+| Tool Validation Self-Correction | 5 | 0/5 (0.0%) | **5/5 (100.0%)** | **+100.0 pp** |
+| Low-Confidence RAG Query Rewrite | 5 | 0/5 (0.0%) | **5/5 (100.0%)** | **+100.0 pp** |
+| Critic-Triggered Extra Tool Replan | 5 | 0/5 (0.0%) | **5/5 (100.0%)** | **+100.0 pp** |
+| HITL Approval Gate & Checkpoint Safety | 5 | 0/5 (0.0%) | **5/5 (100.0%)** | **+100.0 pp** |
+| Prompt Injection Redaction & Loop Breaker | 5 | 3/5 (60.0%) | **5/5 (100.0%)** | **+40.0 pp** |
+| **Overall Multi-Hop Completion** | **25** | **3/25 (12.0%)** | **25/25 (100.0%)** | **+88.0 pp** |

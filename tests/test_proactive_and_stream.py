@@ -189,3 +189,13 @@ def test_write_token_guard_and_rate_limiter(monkeypatch: pytest.MonkeyPatch):
             headers={"Authorization": "Bearer secret-local-token"},
         )
         assert bearer_ok.status_code == 200
+
+
+def test_agent_trajectory_eval_suite_v3_beats_v2():
+    from evals.agent_trajectory_eval import run_trajectory_eval
+
+    res = run_trajectory_eval()
+    assert res["total_cases"] == 25
+    assert res["v3_completion_rate"] == 1.0
+    assert res["v3_completion_rate"] > res["v2_completion_rate"]
+    assert res["v3_avg_steps"] >= 2.0
