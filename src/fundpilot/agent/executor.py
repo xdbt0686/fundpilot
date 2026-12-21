@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from fundpilot.agent.planner import SubTask
+from fundpilot.agent.tools import ToolContext, ToolRegistry, get_default_registry
 from fundpilot.llm.client import ask_llm, strip_meta_commentary
 from fundpilot.llm.prompts import (
     build_executor_prompt,
@@ -17,7 +18,6 @@ from fundpilot.llm.prompts import (
     get_executor_system,
     get_synthesizer_system,
 )
-from fundpilot.ml.router import extract_tickers
 
 logger = logging.getLogger(__name__)
 LLMCallable = Callable[[str, str], str]
@@ -88,146 +88,34 @@ def topological_layers(tasks: list[SubTask]) -> list[list[SubTask]]:
     return layers
 
 
-def _resolve_single_ticker(task: SubTask, watchlist: list[str]) -> str:
-    explicit = str(task.args.get("ticker") or "").upper().strip()
-    if explicit:
-        return explicit
-    found = extract_tickers(task.task, watchlist)
-    if found:
-        return found[0]
-    return watchlist[0] if watchlist else "VUAG"
-
-
 def _run_tool(
     task: SubTask,
     current_poll: dict[str, Any],
     watchlist: list[str],
     lang: str = "zh",
+    registry: ToolRegistry | None = None,
 ) -> Any:
-    tool = task.tool
+    """Dispatch a planned SubTask through the declarative Pydantic ToolRegistry."""
+    reg = registry or get_default_registry()
+    raw_args = dict(task.args or {})
 
-    if tool == "poll":
-        return current_poll
+    # Backfill natural-language context for legacy v2 planner subtasks lacking explicit args
+    if task.tool == "news_rag" and not raw_args.get("query"):
+        raw_args["query"] = task.task
+    if task.tool in {"compare", "profile", "history", "chart", "risk_sim"} and not raw_args.get(
+        "task_hint"
+    ):
+        raw_args["task_hint"] = task.task
 
-    if tool == "overlap":
-        from fundpilot.analytics.overlap import analyze_watchlist_overlap
-
-        tickers = task.args.get("tickers") or watchlist
-        return analyze_watchlist_overlap(tickers)
-
-    if tool == "compare":
-        from fundpilot.analytics.compare import compare_etfs
-
-        ta = str(task.args.get("ticker_a") or "").upper().strip()
-        tb = str(task.args.get("ticker_b") or "").upper().strip()
-        if not ta or not tb:
-            found = extract_tickers(task.task, watchlist)
-            ta = ta or (found[0] if len(found) > 0 else (watchlist[0] if watchlist else "VUAG"))
-            tb = tb or (
-                found[1] if len(found) > 1 else (watchlist[1] if len(watchlist) > 1 else "CSP1")
-            )
-        return compare_etfs(ta, tb, current_poll)
-
-    if tool == "portfolio":
-        from fundpilot.analytics.portfolio import analyze_portfolio
-
-        tickers = task.args.get("tickers") or watchlist
-        return analyze_portfolio(tickers, current_poll)
-
-    if tool == "profile":
-        from fundpilot.data.static_provider import get_etf_profile
-
-        ticker = _resolve_single_ticker(task, watchlist)
-        return get_etf_profile(ticker) or {"error": f"Profile not found for {ticker}"}
-
-    if tool == "recommend":
-        from fundpilot.rules.recommendation_rules import evaluate_all
-
-        return evaluate_all(current_poll, lang=lang)
-
-    if tool == "alert":
-        from fundpilot.rules.trigger_rules import evaluate_triggers
-
-        return evaluate_triggers(current_poll)
-
-    if tool == "history":
-        from fundpilot.analytics.chart import get_history_summary
-
-        ticker = _resolve_single_ticker(task, watchlist)
-        period = str(task.args.get("period", "3mo"))
-        return get_history_summary(ticker, period=period)
-
-    if tool == "chart":
-        from fundpilot.analytics.chart import get_history_summary, plot_kline
-
-        ticker = _resolve_single_ticker(task, watchlist)
-        period = str(task.args.get("period", "3mo"))
-        summary = get_history_summary(ticker, period=period)
-        try:
-            path = plot_kline(ticker, period=period, show=False, save=True)
-            summary["chart_saved"] = str(path) if path else None
-        except Exception as exc:
-            summary["chart_error"] = str(exc)
-        return summary
-
-    if tool == "news_rag":
-        from fundpilot.rag.retriever import get_retriever
-
-        query = str(task.args.get("query") or task.task).strip()
-        ticker = str(task.args.get("ticker") or "").upper().strip() or None
-        top_k = int(task.args.get("top_k", 5))
-        retrieval = get_retriever().search(query, top_k=top_k, ticker=ticker)
-        return retrieval.to_dict()
-
-    if tool == "risk_sim":
-        from fundpilot.quant.metrics import (
-            compute_asset_risk_metrics,
-            compute_correlation_matrix,
-            compute_log_returns,
-            fetch_close_matrix,
-        )
-        from fundpilot.quant.monte_carlo import (
-            simulate_efficient_frontier,
-            simulate_garch_t_mc,
-        )
-        from fundpilot.quant.risk_models import (
-            compute_risk_contributions,
-            fit_garch_t_params,
-            run_stress_tests,
-            shrink_covariance,
-        )
-
-        raw_tickers = task.args.get("tickers") or extract_tickers(task.task, watchlist) or watchlist[:6]
-        tickers = [str(t).upper().strip() for t in raw_tickers if str(t).strip()][:12]
-        period = str(task.args.get("period", "1y"))
-        n_paths = min(int(task.args.get("n_paths", 50_000)), 200_000)
-
-        prices_df = fetch_close_matrix(tickers, period=period)
-        if prices_df.empty or len(prices_df) < 15:
-            return {"error": f"Insufficient historical data for {tickers}"}
-
-        log_ret = compute_log_returns(prices_df)
-        cols = list(log_ret.columns)
-        cov_shrunk = shrink_covariance(log_ret.to_numpy(dtype=float))
-        garch_params = fit_garch_t_params(log_ret)
-
-        mc = simulate_garch_t_mc(garch_params, n_paths=n_paths, backend="auto")
-        frontier = simulate_efficient_frontier(
-            cols, garch_params.mean_daily, cov_shrunk, n_portfolios=30_000, backend="auto"
-        )
-        return {
-            "garch_calibration": garch_params.summary_dict(),
-            "monte_carlo": mc.to_dict(),
-            "risk_contributions": compute_risk_contributions(
-                cols, mc.weights, cov_shrunk, tail_asset_returns=mc.tail_asset_returns
-            ),
-            "stress_tests": run_stress_tests(cols, mc.weights, cov_shrunk),
-            "efficient_frontier": frontier,
-            "correlation": compute_correlation_matrix(prices_df),
-            "asset_metrics": compute_asset_risk_metrics(prices_df),
-        }
-
-    return None
+    ctx = ToolContext(current_poll=current_poll, watchlist=watchlist, lang=lang)
+    result = reg.execute(task.tool, raw_args, ctx)
+    if result.ok:
+        return result.output
+    if result.output is not None:
+        return result.output
+    if result.error_type == "not_found":
+        return None
+    return {"error": result.error or "Tool execution failed", "error_type": result.error_type}
 
 
 class Executor:

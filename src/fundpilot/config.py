@@ -84,6 +84,44 @@ def get_ollama_timeout() -> float | None:
         return None
 
 
+def get_llm_provider_name() -> str:
+    """Active LLM provider: 'ollama' (default), 'openai', 'deepseek', or 'vllm'."""
+    return os.getenv("FUNDPILOT_LLM_PROVIDER", "ollama").strip().lower() or "ollama"
+
+
+def get_llm_base_url(provider: str | None = None) -> str:
+    """Resolve OpenAI-compatible API base URL (including '/v1' suffix)."""
+    explicit = os.getenv("FUNDPILOT_LLM_BASE_URL", "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+    resolved = (provider or get_llm_provider_name()).lower()
+    if resolved == "openai":
+        return "https://api.openai.com/v1"
+    if resolved == "deepseek":
+        return "https://api.deepseek.com/v1"
+    if resolved == "vllm":
+        return os.getenv("VLLM_BASE_URL", "http://localhost:8000/v1").rstrip("/")
+    return f"{get_ollama_base_url()}/v1"
+
+
+def get_llm_api_key(provider: str | None = None) -> str:
+    """Resolve optional Bearer API key for hosted OpenAI-compatible providers."""
+    explicit = os.getenv("FUNDPILOT_LLM_API_KEY", "").strip()
+    if explicit:
+        return explicit
+    resolved = (provider or get_llm_provider_name()).lower()
+    if resolved == "openai":
+        return os.getenv("OPENAI_API_KEY", "").strip()
+    if resolved == "deepseek":
+        return os.getenv("DEEPSEEK_API_KEY", "").strip()
+    return ""
+
+
+def get_llm_model() -> str:
+    """Resolve active LLM model name (FUNDPILOT_LLM_MODEL overrides OLLAMA_MODEL)."""
+    return os.getenv("FUNDPILOT_LLM_MODEL", "").strip() or get_ollama_model()
+
+
 def get_embed_model_name() -> str:
     return os.getenv("FUNDPILOT_EMBED_MODEL", "BAAI/bge-small-zh-v1.5")
 

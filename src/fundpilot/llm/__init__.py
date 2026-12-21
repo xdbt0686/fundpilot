@@ -25,11 +25,24 @@ from fundpilot.llm.prompts import (
     get_recommend_system,
     get_synthesizer_system,
 )
+from fundpilot.llm.provider import (
+    BaseLLMProvider,
+    LLMResponse,
+    OpenAICompatibleProvider,
+    TokenUsage,
+    ToolCallRequest,
+    get_llm_provider,
+)
 
 __all__ = [
     "COMPARE_SYSTEM",
     "OVERLAP_SYSTEM",
     "PORTFOLIO_SYSTEM",
+    "BaseLLMProvider",
+    "LLMResponse",
+    "OpenAICompatibleProvider",
+    "TokenUsage",
+    "ToolCallRequest",
     "ask_llm",
     "build_ask_prompt",
     "build_compare_prompt",
@@ -44,6 +57,7 @@ __all__ = [
     "get_ask_system",
     "get_critic_system",
     "get_executor_system",
+    "get_llm_provider",
     "get_monitor_system",
     "get_planner_system",
     "get_recommend_system",
