@@ -14,6 +14,7 @@ jobs:
     name: Lint & Test (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.12", "3.13"]
 
@@ -21,33 +22,34 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v4
-        with:
-          enable-cache: true
-
       - name: Set up Python ${{ matrix.python-version }}
-        run: uv python install ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
 
-      - name: Install dependencies
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Install dependencies (CPU PyTorch + dev)
         run: |
-          uv venv --python ${{ matrix.python-version }}
-          uv pip install -e ".[dev]"
+          uv venv .venv --python ${{ matrix.python-version }}
+          uv pip install --python .venv/bin/python -e ".[dev]"
+          uv pip install --python .venv/bin/python --index-url https://download.pytorch.org/whl/cpu torch
 
       - name: Run Ruff linter
-        run: uv run ruff check src tests evals main.py web_main.py run_monitor_loop.py run_monitor_once.py
+        run: .venv/bin/ruff check src tests evals main.py web_main.py run_monitor_loop.py run_monitor_once.py
 
       - name: Run Pytest suite
         env:
           FUNDPILOT_RAG_BACKEND: light
-        run: uv run pytest -v
+        run: .venv/bin/pytest -v
 
       - name: Run offline RAG & Agent eval smoke checks
         env:
           FUNDPILOT_RAG_BACKEND: light
         run: |
-          uv run python evals/rag_eval.py --backend light
-          uv run python evals/agent_eval.py
+          .venv/bin/python evals/rag_eval.py --backend light
+          .venv/bin/python evals/agent_eval.py
 
   docker-build:
     name: Verify Docker Build

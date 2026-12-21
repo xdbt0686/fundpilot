@@ -19,6 +19,7 @@ dependencies = [
     "numpy>=1.26.0",
     "sqlalchemy[asyncio]>=2.0.30",
     "aiosqlite>=0.20.0",
+    "python-dotenv>=1.0.0",
 ]
 
 [project.optional-dependencies]
