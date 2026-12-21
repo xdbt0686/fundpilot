@@ -1,0 +1,708 @@
+(() => {
+  "use strict";
+
+  /* ── i18n Dictionary ─────────────────────────────────────────────────── */
+  const STRINGS = {
+    zh: {
+      brand_sub: "AI 基金监控",
+      frame_ai: "AI 分析",
+      frame_control: "提问 / 控制",
+      frame_chart: "K 线图",
+      frame_data: "实时数据",
+      mode_fast: "快速路由",
+      mode_agent: "三层 Agent",
+      ai_status_ready: "就绪",
+      ai_initial: "FundPilot 已就绪。\n\n这里会显示主动问答结果（支持快速路由与三层 Agent）或巡检分析。",
+      monitor_label: "监控",
+      refresh_label: "刷新",
+      monitor_not_started: "未启动",
+      monitor_running: "运行中  PID {pid}",
+      monitor_stopped: "已停止",
+      monitor_exited: "已退出",
+      question_label: "向 AI 提问",
+      question_placeholder: "今天这组ETF有没有明显风格分化？（Ctrl+Enter 发送）",
+      filter_placeholder: "过滤代码...",
+      btn_ask: "提问",
+      btn_inspect: "巡检",
+      btn_refresh: "刷新行情",
+      btn_start: "启动监控",
+      btn_stop: "停止",
+      btn_q1: "谁最值得盯",
+      btn_q2: "差异对比",
+      btn_recommend: "智能评分",
+      snapshot_none: "暂无快照",
+      snapshot_label: "快照：{t}",
+      col_ticker: "代码",
+      col_latest: "最新价",
+      col_prev: "前收盘",
+      col_change: "涨跌幅",
+      col_time: "时间",
+      chart_hint: "点击右侧表格中任意一行加载 K 线图",
+      chart_loading: "加载中…",
+      chart_done: "图表已加载",
+      chart_fail: "图表加载失败",
+      asking: "正在调用 AI，请稍候…",
+      ask_done: "问答完成",
+      ask_fail: "问答失败",
+      inspecting: "正在巡检，请稍候…",
+      inspect_done: "巡检完成",
+      inspect_fail: "巡检失败",
+      recommending: "正在生成评分，请稍候…",
+      recommend_done: "评分完成",
+      recommend_fail: "评分失败",
+      refreshing: "正在并发刷新行情…",
+      refresh_done: "行情已更新",
+      refresh_fail: "行情刷新失败",
+      monitor_already: "监控进程已在运行",
+      start_ok: "监控已启动",
+      stop_ok: "监控已停止",
+      q1_text: "现在谁最值得重点盯？",
+      q2_text: "VUAG 和 CSP1 当前差异主要在哪？",
+      statusbar_ready: "就绪",
+      lang_btn: "EN",
+      ratings_header: "── 评分排行 ──────────────────────────────",
+      ratings_score: "分",
+      ratings_daily: "日",
+    },
+    en: {
+      brand_sub: "AI Fund Monitor",
+      frame_ai: "AI Analysis",
+      frame_control: "Ask / Control",
+      frame_chart: "K-Line Chart",
+      frame_data: "Live Data",
+      mode_fast: "Fast Router",
+      mode_agent: "3-Layer Agent",
+      ai_status_ready: "Ready",
+      ai_initial: "FundPilot is ready.\n\nAI responses (Fast Router or 3-Layer Agent) and inspection results will appear here.",
+      monitor_label: "Monitor",
+      refresh_label: "Refreshed",
+      monitor_not_started: "Not started",
+      monitor_running: "Running  PID {pid}",
+      monitor_stopped: "Stopped",
+      monitor_exited: "Exited",
+      question_label: "Ask AI",
+      question_placeholder: "Any style divergence in today's ETFs? (Ctrl+Enter to send)",
+      filter_placeholder: "Filter ticker...",
+      btn_ask: "Ask",
+      btn_inspect: "Inspect",
+      btn_refresh: "Refresh Live",
+      btn_start: "Start Monitor",
+      btn_stop: "Stop",
+      btn_q1: "Who to Watch",
+      btn_q2: "Compare ETFs",
+      btn_recommend: "Recommend",
+      snapshot_none: "No snapshot",
+      snapshot_label: "Snapshot: {t}",
+      col_ticker: "Ticker",
+      col_latest: "Latest",
+      col_prev: "Prev Close",
+      col_change: "Change %",
+      col_time: "Time",
+      chart_hint: "Click any row in the table to load chart",
+      chart_loading: "Loading…",
+      chart_done: "Chart loaded",
+      chart_fail: "Chart failed",
+      asking: "Calling AI, please wait…",
+      ask_done: "Ask complete",
+      ask_fail: "Ask failed",
+      inspecting: "Inspecting, please wait…",
+      inspect_done: "Inspection complete",
+      inspect_fail: "Inspection failed",
+      recommending: "Generating recommendations…",
+      recommend_done: "Recommend complete",
+      recommend_fail: "Recommend failed",
+      refreshing: "Refreshing live quotes…",
+      refresh_done: "Quotes refreshed",
+      refresh_fail: "Refresh failed",
+      monitor_already: "Monitor is already running",
+      start_ok: "Monitor started",
+      stop_ok: "Monitor stopped",
+      q1_text: "Which asset deserves the most attention right now?",
+      q2_text: "What are the main differences between VUAG and CSP1?",
+      statusbar_ready: "Ready",
+      lang_btn: "中文",
+      ratings_header: "── Signal Rankings ───────────────────────",
+      ratings_score: "Score",
+      ratings_daily: "Daily",
+    },
+  };
+
+  /* ── App State ───────────────────────────────────────────────────────── */
+  const state = {
+    lang: "zh",
+    askMode: "fast",
+    aiHasContent: false,
+    selectedTicker: null,
+    currentPeriod: "3mo",
+    filterText: "",
+    lastSnapshot: null,
+    lastMonitor: { running: false, pid: null, status: "not_started" },
+    alertsByTicker: {},
+    wsRetryMs: 1500,
+  };
+
+  /* ── DOM Elements ────────────────────────────────────────────────────── */
+  const $ = (id) => document.getElementById(id);
+  const el = {
+    aiOutput: $("ai-output"),
+    aiDot: $("ai-dot"),
+    aiStatus: $("ai-status"),
+    aiBadge: $("ai-badge"),
+    tableBody: $("table-body"),
+    snapshotMeta: $("snapshot-meta"),
+    monitorDot: $("monitor-dot"),
+    monitorText: $("monitor-status-text"),
+    monitorCtrl: $("monitor-status-ctrl"),
+    refreshTime: $("refresh-time"),
+    statusMsg: $("status-msg"),
+    questionInput: $("question-input"),
+    tickerFilter: $("ticker-filter"),
+    chartContainer: $("chart-container"),
+    chartTickerLabel: $("chart-ticker-label"),
+    chartPlaceholder: $("chart-placeholder"),
+    chartLoading: $("chart-loading"),
+    langBtn: $("lang-btn"),
+    clock: $("clock"),
+  };
+
+  /* ── Helpers ─────────────────────────────────────────────────────────── */
+  function t(key, vars = {}) {
+    let text = STRINGS[state.lang][key] || key;
+    for (const [k, v] of Object.entries(vars)) {
+      text = text.replaceAll(`{${k}}`, String(v));
+    }
+    return text;
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#39;");
+  }
+
+  function setStatus(msg) {
+    el.statusMsg.textContent = msg;
+  }
+
+  function setAiBadge(text) {
+    if (!text) {
+      el.aiBadge.classList.add("hidden");
+      el.aiBadge.textContent = "";
+      return;
+    }
+    el.aiBadge.textContent = text;
+    el.aiBadge.classList.remove("hidden");
+  }
+
+  function setAi(text, statusKey, dotClass = "done", badgeText = "") {
+    el.aiOutput.textContent = text;
+    el.aiStatus.textContent = t(statusKey);
+    el.aiDot.className = `ai-dot ${dotClass}`;
+    setAiBadge(badgeText);
+    state.aiHasContent = true;
+  }
+
+  function setBusy(busy) {
+    ["btn-ask", "btn-inspect", "btn-refresh", "btn-recommend", "btn-q1", "btn-q2"].forEach((id) => {
+      const btn = $(id);
+      if (btn) btn.disabled = busy;
+    });
+  }
+
+  function fmtPrice(v) {
+    const n = Number.parseFloat(v);
+    return Number.isNaN(n) ? "--" : n.toFixed(4);
+  }
+
+  function fmtChange(v) {
+    const n = Number.parseFloat(v);
+    if (Number.isNaN(n)) return "--";
+    return `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
+  }
+
+  function changeClass(v) {
+    const n = Number.parseFloat(v);
+    if (Number.isNaN(n) || Math.abs(n) < 0.05) return "flat";
+    return n > 0 ? "up" : "down";
+  }
+
+  function formatShortTime(ts) {
+    if (!ts) return "--";
+    return String(ts).replace("T", " ").replace("+00:00", "Z");
+  }
+
+  async function apiJson(url, options = {}) {
+    const res = await fetch(url, options);
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.detail || `HTTP ${res.status}`);
+    }
+    return data;
+  }
+
+  /* ── i18n Rendering ──────────────────────────────────────────────────── */
+  function applyLang() {
+    document.querySelectorAll("[data-i18n]").forEach((node) => {
+      node.textContent = t(node.getAttribute("data-i18n"));
+    });
+    document.querySelectorAll("[data-i18n-placeholder]").forEach((node) => {
+      node.placeholder = t(node.getAttribute("data-i18n-placeholder"));
+    });
+    el.langBtn.textContent = t("lang_btn");
+    if (!state.aiHasContent) {
+      el.aiOutput.textContent = t("ai_initial");
+    }
+    updateMonitorUI(state.lastMonitor);
+    if (state.lastSnapshot && state.lastSnapshot.polled_at) {
+      el.snapshotMeta.textContent = t("snapshot_label", {
+        t: formatShortTime(state.lastSnapshot.polled_at),
+      });
+    }
+  }
+
+  function updateMonitorUI(mon) {
+    state.lastMonitor = mon || state.lastMonitor;
+    const txt = state.lastMonitor.running
+      ? t("monitor_running", { pid: state.lastMonitor.pid })
+      : state.lastMonitor.status === "not_started"
+        ? t("monitor_not_started")
+        : state.lastMonitor.status === "stopped"
+          ? t("monitor_stopped")
+          : t("monitor_exited");
+    el.monitorText.textContent = txt;
+    el.monitorCtrl.textContent = txt;
+    el.monitorDot.className = "dot" + (state.lastMonitor.running ? " running" : "");
+  }
+
+  /* ── TradingView Chart ───────────────────────────────────────────────── */
+  let chart = null;
+  let candleSeries = null;
+
+  function initChart() {
+    if (typeof LightweightCharts === "undefined") return;
+    if (chart) {
+      chart.remove();
+      chart = null;
+    }
+
+    chart = LightweightCharts.createChart(el.chartContainer, {
+      layout: {
+        background: { type: "solid", color: "#161b22" },
+        textColor: "#8b949e",
+      },
+      grid: {
+        vertLines: { color: "#21262d" },
+        horzLines: { color: "#21262d" },
+      },
+      crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+      rightPriceScale: { borderColor: "#30363d" },
+      timeScale: {
+        borderColor: "#30363d",
+        timeVisible: true,
+        secondsVisible: false,
+      },
+      width: el.chartContainer.clientWidth,
+      height: el.chartContainer.clientHeight,
+    });
+
+    candleSeries = chart.addCandlestickSeries({
+      upColor: "#3fb950",
+      downColor: "#f85149",
+      borderUpColor: "#3fb950",
+      borderDownColor: "#f85149",
+      wickUpColor: "#3fb950",
+      wickDownColor: "#f85149",
+    });
+
+    new ResizeObserver(() => {
+      if (chart) {
+        chart.applyOptions({
+          width: el.chartContainer.clientWidth,
+          height: el.chartContainer.clientHeight,
+        });
+      }
+    }).observe(el.chartContainer);
+  }
+
+  async function loadInlineChart(ticker, period) {
+    if (!ticker) return;
+    const chosenPeriod = period || state.currentPeriod;
+
+    el.chartTickerLabel.textContent = `${ticker}  ${chosenPeriod.toUpperCase()}`;
+    el.chartPlaceholder.style.display = "none";
+    el.chartLoading.classList.add("active");
+    setStatus(t("chart_loading"));
+
+    try {
+      const data = await apiJson(
+        `/api/history/${encodeURIComponent(ticker)}?period=${encodeURIComponent(chosenPeriod)}`
+      );
+      const bars = data.bars || [];
+      if (!bars.length) throw new Error("no data");
+
+      if (!chart) initChart();
+      if (candleSeries) {
+        candleSeries.setData(bars);
+        chart.timeScale().fitContent();
+      }
+      const label = data.symbol && data.symbol !== ticker ? `${ticker} (${data.symbol})` : ticker;
+      el.chartTickerLabel.textContent = `${label}  ${chosenPeriod.toUpperCase()}`;
+      setStatus(`${t("chart_done")}: ${ticker} ${chosenPeriod}`);
+    } catch (err) {
+      el.chartPlaceholder.style.display = "flex";
+      setStatus(`${t("chart_fail")}: ${err.message}`);
+    } finally {
+      el.chartLoading.classList.remove("active");
+    }
+  }
+
+  /* ── Market Data Table & Alerts ──────────────────────────────────────── */
+  function alertRowClass(level) {
+    if (level === "critical") return "row-critical";
+    if (level === "warning") return "row-warning";
+    if (level === "info") return "row-info";
+    if (level === "up") return "row-up";
+    return "";
+  }
+
+  function applyRowHighlights() {
+    el.tableBody.querySelectorAll("tr[data-ticker]").forEach((tr) => {
+      const ticker = tr.dataset.ticker;
+      const alert = state.alertsByTicker[ticker];
+      tr.className = [
+        state.selectedTicker === ticker ? "selected" : "",
+        alertRowClass(alert),
+      ]
+        .filter(Boolean)
+        .join(" ");
+    });
+  }
+
+  function renderTable(snapshot) {
+    if (!snapshot || !snapshot.data) return;
+    state.lastSnapshot = snapshot;
+
+    const polledAt = formatShortTime(snapshot.polled_at);
+    el.snapshotMeta.textContent = t("snapshot_label", { t: polledAt });
+    el.refreshTime.textContent = polledAt;
+
+    const filter = state.filterText.trim().toUpperCase();
+    const rows = Object.entries(snapshot.data)
+      .filter(([ticker]) => !filter || ticker.toUpperCase().includes(filter))
+      .map(([ticker, item]) => ({
+        ticker,
+        latest: item.latest_price,
+        prev: item.previous_close,
+        change: item.daily_change_pct,
+        ts: formatShortTime(item.timestamp),
+        cls: changeClass(item.daily_change_pct),
+      }))
+      .sort((a, b) => a.ticker.localeCompare(b.ticker));
+
+    el.tableBody.innerHTML = rows
+      .map((row) => {
+        const alert = state.alertsByTicker[row.ticker];
+        const dot = alert ? `<span class="alert-dot ${escapeHtml(alert)}"></span>` : "";
+        const rowCls = [
+          state.selectedTicker === row.ticker ? "selected" : "",
+          alertRowClass(alert),
+        ]
+          .filter(Boolean)
+          .join(" ");
+        const safeTicker = escapeHtml(row.ticker);
+        return `
+          <tr data-ticker="${safeTicker}" class="${rowCls}">
+            <td>${safeTicker}${dot}</td>
+            <td class="${row.cls}">${fmtPrice(row.latest)}</td>
+            <td class="flat">${fmtPrice(row.prev)}</td>
+            <td><span class="change-chip ${row.cls}">${fmtChange(row.change)}</span></td>
+            <td class="flat ts-cell">${escapeHtml(row.ts)}</td>
+          </tr>`;
+      })
+      .join("");
+  }
+
+  async function fetchAlerts() {
+    try {
+      const data = await apiJson("/api/alerts");
+      const events = data.events || [];
+      const nextAlerts = {};
+      const sevOrder = { critical: 0, warning: 1, info: 2 };
+
+      for (const ev of events) {
+        const ticker = ev.ticker;
+        if (!ticker || ticker === "WATCHLIST") continue;
+        const sev = String(ev.severity || "info").toLowerCase();
+        const normalized = ["critical", "danger", "strong"].includes(sev)
+          ? "critical"
+          : ["high", "warning", "medium"].includes(sev)
+            ? "warning"
+            : "info";
+        const existing = nextAlerts[ticker];
+        if (!existing || sevOrder[normalized] < sevOrder[existing]) {
+          nextAlerts[ticker] = normalized;
+        }
+      }
+
+      state.alertsByTicker = nextAlerts;
+      applyRowHighlights();
+    } catch {
+      /* ignore transient alert polling errors */
+    }
+  }
+
+  /* ── WebSocket (Incremental Tick + Heartbeat + Backoff) ──────────────── */
+  function connectWS() {
+    const protocol = location.protocol === "https:" ? "wss" : "ws";
+    const ws = new WebSocket(`${protocol}://${location.host}/ws`);
+
+    ws.onopen = () => {
+      state.wsRetryMs = 1500;
+    };
+
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.type === "tick") {
+          if (msg.snapshot && msg.snapshot.data) {
+            renderTable(msg.snapshot);
+          }
+          if (msg.monitor) {
+            updateMonitorUI(msg.monitor);
+          }
+        }
+      } catch {
+        /* ignore malformed messages */
+      }
+    };
+
+    ws.onclose = () => {
+      setTimeout(connectWS, state.wsRetryMs);
+      state.wsRetryMs = Math.min(state.wsRetryMs * 1.5, 10000);
+    };
+  }
+
+  /* ── AI & Monitor Actions ────────────────────────────────────────────── */
+  async function askAI() {
+    const question = el.questionInput.value.trim();
+    if (!question) return;
+
+    setBusy(true);
+    el.aiDot.className = "ai-dot busy";
+    el.aiStatus.textContent = t("asking");
+    el.aiOutput.textContent = t("asking");
+    setAiBadge(state.askMode === "agent" ? "3-Layer" : "Router");
+    setStatus(t("asking"));
+
+    try {
+      const data = await apiJson("/api/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question, lang: state.lang, mode: state.askMode }),
+      });
+
+      let badge = "";
+      let output = data.ai_text || "(no response)";
+      if (data.mode === "agent") {
+        const passed = data.critic_passed ? "PASS" : "WARN";
+        badge = `Agent · ${data.attempts || 1}r · ${passed}`;
+        if (Array.isArray(data.plan) && data.plan.length) {
+          output += `\n\n── Plan ──\n${data.plan.join("\n")}`;
+        }
+      } else if (data.intent) {
+        badge = `intent:${data.intent}`;
+      }
+
+      setAi(output, "ask_done", "done", badge);
+      if (data.snapshot) renderTable(data.snapshot);
+      setStatus(t("ask_done"));
+    } catch (err) {
+      setAi(`${t("ask_fail")}: ${err.message}`, "ask_fail", "error");
+      setStatus(t("ask_fail"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function inspectAI() {
+    setBusy(true);
+    el.aiDot.className = "ai-dot busy";
+    el.aiStatus.textContent = t("inspecting");
+    el.aiOutput.textContent = t("inspecting");
+    setAiBadge("");
+    setStatus(t("inspecting"));
+
+    try {
+      const data = await apiJson("/api/inspect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lang: state.lang }),
+      });
+      setAi(data.ai_text, "inspect_done", "done", "inspect");
+      if (data.snapshot) renderTable(data.snapshot);
+      await fetchAlerts();
+      setStatus(t("inspect_done"));
+    } catch (err) {
+      setAi(`${t("inspect_fail")}: ${err.message}`, "inspect_fail", "error");
+      setStatus(t("inspect_fail"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function recommendAI() {
+    setBusy(true);
+    el.aiDot.className = "ai-dot busy";
+    el.aiStatus.textContent = t("recommending");
+    el.aiOutput.textContent = t("recommending");
+    setAiBadge("");
+    setStatus(t("recommending"));
+
+    try {
+      const data = await apiJson("/api/recommend", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lang: state.lang }),
+      });
+
+      let out = "";
+      if (data.ratings) {
+        const sorted = Object.entries(data.ratings).sort((a, b) => b[1].score - a[1].score);
+        out += `${t("ratings_header")}\n`;
+        for (const [ticker, r] of sorted) {
+          const snap = r.price_snapshot || {};
+          const daily =
+            snap.daily_change_pct != null
+              ? `${snap.daily_change_pct >= 0 ? "+" : ""}${Number(snap.daily_change_pct).toFixed(2)}%`
+              : "--";
+          out += `  ${ticker.padEnd(8)} ${r.signal_label.padEnd(12)} ${t("ratings_score")}: ${String(r.score).padStart(3)}   ${t("ratings_daily")}: ${daily}\n`;
+        }
+        out += "\n";
+      }
+      out += data.ai_text || "(no response)";
+      setAi(out, "recommend_done", "done", "signals");
+      if (data.snapshot) renderTable(data.snapshot);
+      setStatus(t("recommend_done"));
+    } catch (err) {
+      setAi(`${t("recommend_fail")}: ${err.message}`, "recommend_fail", "error");
+      setStatus(t("recommend_fail"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function refreshData() {
+    setBusy(true);
+    setStatus(t("refreshing"));
+    try {
+      const snapshot = await apiJson("/api/refresh", { method: "POST" });
+      renderTable(snapshot);
+      await fetchAlerts();
+      setStatus(`${t("refresh_done")} (${new Date().toLocaleTimeString()})`);
+    } catch (err) {
+      setStatus(`${t("refresh_fail")}: ${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function startMonitor() {
+    try {
+      const data = await apiJson("/api/monitor/start", { method: "POST" });
+      updateMonitorUI(data);
+      setStatus(data.ok ? t("start_ok") : t("monitor_already"));
+    } catch (err) {
+      setStatus(err.message);
+    }
+  }
+
+  async function stopMonitor() {
+    try {
+      const data = await apiJson("/api/monitor/stop", { method: "POST" });
+      if (data.ok) updateMonitorUI({ running: false, pid: null, status: "stopped" });
+      setStatus(t("stop_ok"));
+    } catch (err) {
+      setStatus(err.message);
+    }
+  }
+
+  /* ── Clock & Event Wiring ────────────────────────────────────────────── */
+  function tickClock() {
+    el.clock.textContent = new Date().toLocaleString("zh-CN", { hour12: false });
+  }
+
+  function wireEvents() {
+    el.tableBody.addEventListener("click", (event) => {
+      const row = event.target.closest("tr[data-ticker]");
+      if (!row) return;
+      state.selectedTicker = row.dataset.ticker;
+      applyRowHighlights();
+      loadInlineChart(state.selectedTicker, state.currentPeriod);
+    });
+
+    el.tickerFilter.addEventListener("input", () => {
+      state.filterText = el.tickerFilter.value;
+      if (state.lastSnapshot) renderTable(state.lastSnapshot);
+    });
+
+    document.querySelectorAll(".btn-period").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".btn-period").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.currentPeriod = btn.dataset.period;
+        if (state.selectedTicker) loadInlineChart(state.selectedTicker, state.currentPeriod);
+      });
+    });
+
+    document.querySelectorAll(".mode-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".mode-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.askMode = btn.dataset.mode;
+      });
+    });
+
+    $("btn-ask").addEventListener("click", askAI);
+    $("btn-inspect").addEventListener("click", inspectAI);
+    $("btn-refresh").addEventListener("click", refreshData);
+    $("btn-start").addEventListener("click", startMonitor);
+    $("btn-stop").addEventListener("click", stopMonitor);
+    $("btn-recommend").addEventListener("click", recommendAI);
+    $("btn-q1").addEventListener("click", () => {
+      el.questionInput.value = t("q1_text");
+      askAI();
+    });
+    $("btn-q2").addEventListener("click", () => {
+      el.questionInput.value = t("q2_text");
+      askAI();
+    });
+
+    el.questionInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && event.ctrlKey) {
+        event.preventDefault();
+        askAI();
+      }
+    });
+
+    el.langBtn.addEventListener("click", () => {
+      state.lang = state.lang === "zh" ? "en" : "zh";
+      applyLang();
+    });
+  }
+
+  /* ── Bootstrap ───────────────────────────────────────────────────────── */
+  window.addEventListener("load", () => {
+    initChart();
+  });
+
+  wireEvents();
+  applyLang();
+  tickClock();
+  setInterval(tickClock, 1000);
+  connectWS();
+  fetchAlerts();
+  setInterval(fetchAlerts, 10000);
+})();

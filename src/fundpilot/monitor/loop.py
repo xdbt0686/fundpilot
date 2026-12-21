@@ -1,0 +1,217 @@
+"""Single-shot inspection and continuous background monitoring loop."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from typing import Any
+
+from fundpilot.agent.event_agent import EventAgent
+from fundpilot.config import (
+    LAST_SNAPSHOT_FILE,
+    MONITOR_STATE_FILE,
+    load_json,
+    load_settings,
+    load_watchlist,
+    minutes_between,
+    save_json,
+    setup_logging,
+    utc_now_iso,
+)
+from fundpilot.monitor.notifier import build_notification_text, notify_user
+from fundpilot.monitor.poller import poll_once
+from fundpilot.rules.trigger_rules import evaluate_triggers
+
+logger = logging.getLogger(__name__)
+SEP = "─" * 60
+
+
+def can_call_ai(state: dict[str, Any], current_ts: str, cooldown_minutes: int) -> bool:
+    last_call = state.get("last_ai_call_at")
+    if not last_call:
+        return True
+    elapsed = minutes_between(last_call, current_ts)
+    return True if elapsed is None else elapsed >= cooldown_minutes
+
+
+def _print_poll_summary(poll: dict[str, Any]) -> None:
+    data = poll.get("data", {})
+    print(f"\n{SEP}")
+    print(f"  行情快照  ({poll.get('polled_at', '?')})  共 {len(data)} 只")
+    print(SEP)
+    print(f"  {'代码':<10} {'最新价':>10}  {'日涨跌':>8}  {'周涨跌':>8}  {'数据日期':>12}")
+    print(SEP)
+    for ticker, item in data.items():
+        price = item.get("latest_price")
+        d_pct = item.get("daily_change_pct")
+        w_pct = item.get("week_change_pct")
+        date = item.get("data_date", "")
+        p_str = f"{price:.4f}" if price is not None else "    --"
+        d_str = f"{d_pct:+.2f}%" if d_pct is not None else "    --"
+        w_str = f"{w_pct:+.2f}%" if w_pct is not None else "    --"
+        print(f"  {ticker:<10} {p_str:>10}  {d_str:>8}  {w_str:>8}  {date:>12}")
+    print(SEP)
+
+
+def _print_trigger_summary(tr: dict[str, Any]) -> None:
+    ms = tr.get("market_summary") or {}
+    top = ms.get("max_abs_move_ticker")
+    top_m = ms.get("max_abs_move_pct")
+    top_str = f"  最大波动：{top} {float(top_m):+.2f}%" if top and top_m is not None else ""
+
+    print(f"\n{SEP}")
+    print(
+        f"  触发规则摘要 — "
+        f"上涨 {ms.get('up_count', 0)} / "
+        f"下跌 {ms.get('down_count', 0)} / "
+        f"持平 {ms.get('flat_count', 0)}"
+        f"{top_str}"
+    )
+    events = tr.get("events") or []
+    if events:
+        print(f"  触发事件（{len(events)} 个）：")
+        for ev in events:
+            ticker = ev.get("ticker") or "全局"
+            sev = ev.get("severity", "info")
+            print(f"    [{sev:6}] {ticker}: {ev.get('title', '')}")
+    else:
+        print("  无触发事件。")
+    print(SEP)
+
+
+def run_monitor_once(lang: str = "zh") -> dict[str, Any]:
+    """Run a single polling, rule evaluation, and AI analysis cycle."""
+    setup_logging()
+    watchlist = load_watchlist()
+    settings = load_settings()
+    agent = EventAgent()
+
+    current_poll = poll_once(watchlist)
+    last_snapshot = load_json(LAST_SNAPSHOT_FILE, {})
+    state = load_json(MONITOR_STATE_FILE, {})
+    if not isinstance(state, dict):
+        state = {}
+
+    trigger_result = evaluate_triggers(
+        current_poll=current_poll,
+        last_snapshot=last_snapshot if isinstance(last_snapshot, dict) else None,
+        state=state,
+        config=settings,
+    )
+    ai_result = agent.analyze_monitor_cycle(
+        current_poll=current_poll,
+        trigger_result=trigger_result,
+        lang=lang,
+    )
+
+    _print_poll_summary(current_poll)
+    _print_trigger_summary(trigger_result)
+    print(f"\n{SEP}\n  AI 分析\n{SEP}\n{ai_result.get('ai_text', '（无回答）')}\n{SEP}")
+
+    state["last_ai_call_at"] = current_poll["polled_at"]
+    if trigger_result.get("inspection_needed"):
+        state["last_inspection_at"] = current_poll["polled_at"]
+
+    save_json(MONITOR_STATE_FILE, state)
+    save_json(LAST_SNAPSHOT_FILE, current_poll)
+
+    return {
+        "snapshot": current_poll,
+        "trigger_result": trigger_result,
+        "ai_result": ai_result,
+    }
+
+
+def run_monitor_loop(
+    stop_event: threading.Event | None = None,
+    lang: str = "zh",
+) -> None:
+    """Continuously poll the watchlist, evaluate triggers, and notify on significant events."""
+    setup_logging()
+    agent = EventAgent()
+    initial_settings = load_settings()
+    initial_watchlist = load_watchlist()
+
+    logger.info("Monitor loop started (%d tickers).", len(initial_watchlist))
+    logger.info(
+        "Settings: interval=%ss | cooldown=%smin | alert=%s%%",
+        initial_settings.get("poll_interval_seconds"),
+        initial_settings.get("ai_cooldown_minutes"),
+        initial_settings.get("daily_move_alert_pct"),
+    )
+
+    while not (stop_event and stop_event.is_set()):
+        settings = load_settings()
+        watchlist = load_watchlist()
+        logger.info("Polling cycle started at %s", utc_now_iso())
+
+        try:
+            current_poll = poll_once(watchlist)
+            last_snapshot = load_json(LAST_SNAPSHOT_FILE, {})
+            state = load_json(MONITOR_STATE_FILE, {})
+            if not isinstance(state, dict):
+                state = {}
+
+            trigger_result = evaluate_triggers(
+                current_poll=current_poll,
+                last_snapshot=last_snapshot if isinstance(last_snapshot, dict) else None,
+                state=state,
+                config=settings,
+            )
+
+            should_run_ai = bool(trigger_result.get("should_run_ai"))
+            ai_allowed = can_call_ai(
+                state=state,
+                current_ts=current_poll["polled_at"],
+                cooldown_minutes=int(settings["ai_cooldown_minutes"]),
+            )
+
+            ms = trigger_result.get("market_summary") or {}
+            logger.info(
+                "Market summary: up=%d down=%d flat=%d | events=%d | ai=%s | cooldown_ok=%s",
+                ms.get("up_count", 0),
+                ms.get("down_count", 0),
+                ms.get("flat_count", 0),
+                len(trigger_result.get("events", [])),
+                should_run_ai,
+                ai_allowed,
+            )
+
+            if should_run_ai and ai_allowed:
+                ai_result = agent.analyze_monitor_cycle(
+                    current_poll=current_poll,
+                    trigger_result=trigger_result,
+                    lang=lang,
+                )
+                notify_user("FundPilot 监控提醒", build_notification_text(ai_result))
+
+                state["last_ai_call_at"] = current_poll["polled_at"]
+                if trigger_result.get("inspection_needed"):
+                    state["last_inspection_at"] = current_poll["polled_at"]
+                save_json(MONITOR_STATE_FILE, state)
+            else:
+                logger.info("AI skipped this cycle.")
+
+            save_json(LAST_SNAPSHOT_FILE, current_poll)
+
+        except KeyboardInterrupt:
+            logger.info("Monitor loop stopped by user.")
+            break
+        except Exception:
+            logger.exception("Monitor cycle error")
+
+        interval = max(5, int(settings.get("poll_interval_seconds", 300)))
+        if stop_event is not None:
+            if stop_event.wait(interval):
+                break
+        else:
+            try:
+                time.sleep(interval)
+            except KeyboardInterrupt:
+                logger.info("Monitor loop stopped by user.")
+                break
+
+
+def main() -> None:
+    run_monitor_loop()

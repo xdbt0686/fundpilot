@@ -1,0 +1,69 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fundpilot"
+version = "2.0.0"
+description = "Local AI agent and real-time web dashboard for monitoring ETFs, stocks, indices, and crypto."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.7.0",
+    "requests>=2.31.0",
+    "yfinance>=0.2.40",
+    "pandas>=2.0.0",
+]
+
+[project.optional-dependencies]
+chart = [
+    "mplfinance>=0.12.10b0",
+    "matplotlib>=3.8.0",
+]
+ml = [
+    "torch>=2.1.0",
+]
+windows = [
+    "win10toast>=0.9; sys_platform == 'win32'",
+]
+dev = [
+    "pytest>=8.0.0",
+    "httpx>=0.27.0",
+    "ruff>=0.6.0",
+]
+all = [
+    "fundpilot[chart,ml,windows,dev]",
+]
+
+[project.scripts]
+fundpilot = "fundpilot.cli:main"
+fundpilot-web = "fundpilot.api.runner:main"
+fundpilot-monitor = "fundpilot.monitor.loop:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501", "RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.per-file-ignores]
+"main.py" = ["E402"]
+"web_main.py" = ["E402"]
+"run_monitor_loop.py" = ["E402"]
+"run_monitor_once.py" = ["E402"]
+
+

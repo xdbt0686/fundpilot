@@ -1,0 +1,86 @@
+"""Integration tests for FundPilot FastAPI endpoints."""
+
+from __future__ import annotations
+
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+from fundpilot.api.server import create_app
+
+
+def test_health_and_static_assets():
+    client = TestClient(create_app())
+    resp = client.get("/api/health")
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "ok"
+
+    index = client.get("/")
+    assert index.status_code == 200
+    assert "/static/app.js" in index.text
+
+    js = client.get("/static/app.js")
+    assert js.status_code == 200
+    css = client.get("/static/styles.css")
+    assert css.status_code == 200
+
+
+def test_watchlist_and_settings():
+    client = TestClient(create_app())
+    wl = client.get("/api/watchlist")
+    assert wl.status_code == 200
+    assert "VUAG" in wl.json()["tickers"]
+
+    settings = client.get("/api/settings")
+    assert settings.status_code == 200
+    assert settings.json()["poll_interval_seconds"] >= 5
+
+
+def test_history_uses_symbol_resolution():
+    client = TestClient(create_app())
+    mock_bars = [{"time": "2026-01-02", "open": 90.0, "high": 91.0, "low": 89.5, "close": 90.8, "volume": 1000}]
+    with patch("fundpilot.api.server.fetch_ohlcv_bars", return_value=("VUAG.L", mock_bars)) as mock_fn:
+        resp = client.get("/api/history/vuag?period=1mo")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ticker"] == "VUAG"
+        assert body["symbol"] == "VUAG.L"
+        assert body["bars"] == mock_bars
+        mock_fn.assert_called_once_with("VUAG", "1mo")
+
+
+def test_ask_fast_mode_uses_router_and_returns_intent():
+    client = TestClient(create_app())
+    fake_poll = {"polled_at": "2026-01-01T10:00:00+00:00", "data": {"VUAG": {"daily_change_pct": 1.0}}}
+
+    with (
+        patch("fundpilot.api.server.get_fresh_or_poll", return_value=fake_poll),
+        patch("fundpilot.agent.event_agent.EventAgent.answer_user_question", return_value={"ai_text": "mocked"}),
+    ):
+        resp = client.post("/api/ask", json={"question": "VUAG和CSP1重叠吗？", "lang": "zh", "mode": "fast"})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["mode"] == "fast"
+        assert body["intent"] == "overlap"
+        assert body["ai_text"] == "mocked"
+
+
+def test_ask_agent_mode_runs_orchestrator():
+    client = TestClient(create_app())
+    fake_poll = {"polled_at": "2026-01-01T10:00:00+00:00", "data": {"VUAG": {"daily_change_pct": 1.0}}}
+    fake_orch = {
+        "final_answer": "agent answer",
+        "plan": ["[0] poll: fetch", "[1] synthesize: answer"],
+        "attempts": 1,
+        "critic_passed": True,
+    }
+
+    with (
+        patch("fundpilot.api.server.get_fresh_or_poll", return_value=fake_poll),
+        patch("fundpilot.agent.orchestrator.Orchestrator.run", return_value=fake_orch),
+    ):
+        resp = client.post("/api/ask", json={"question": "Analyze VUAG", "lang": "en", "mode": "agent"})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["mode"] == "agent"
+        assert body["critic_passed"] is True
+        assert body["ai_text"] == "agent answer"

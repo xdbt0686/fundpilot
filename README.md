@@ -1,25 +1,18 @@
 # FundPilot
 
-A local AI agent for monitoring ETFs, stocks, indices, and crypto — powered by a locally-running LLM (Ollama) and a real-time web dashboard.
-
-FundPilot fetches live market data, evaluates technical signals, generates AI commentary, and provides buy/hold/sell recommendations — all running on your own machine with no cloud dependency.
+A local AI agent and real-time web dashboard for monitoring ETFs, stocks, indices, and crypto — powered by a locally-running LLM (Ollama), concurrent market polling, and a PyTorch intent classifier.
 
 ---
 
-## Features
+## Key Highlights (v2.0 Clean Architecture)
 
-- **Multi-asset monitoring** — UK UCITS ETFs, US stocks, UK blue chips, global indices, crypto (29 assets out of the box)
-- **Real-time web dashboard** — FastAPI + single-page app with WebSocket push, auto-refreshes every 3 seconds
-- **Interactive K-line charts** — TradingView Lightweight Charts embedded in the dashboard; click any ticker to load OHLCV candlesticks with 1M / 3M / 6M / 1Y / 2Y period selector
-- **3-layer AI Agent** — Planner → Executor → Critic architecture for structured, self-checking analysis
-- **PyTorch intent classifier** — character n-gram MLP trained on 390 labelled examples; accuracy **89.8%** on held-out test set (+15.3 pp over regex baseline), routes user questions to the correct tool automatically
-- **Technical scoring** — daily / weekly / monthly momentum, MA20 deviation, volume anomaly
-- **Buy/hold/sell recommendations** — AI-generated, based on quantitative signal scores
-- **ETF overlap analysis** — detects redundant holdings across the watchlist
-- **Portfolio composition report** — regional exposure, EM allocation, TER summary
-- **Bilingual UI** — toggle all labels, buttons, and AI responses between 中文 and English with one click
-- **Alert highlights** — colour-coded row highlights and severity dots for critical events
-- **Fully local** — runs on Ollama (qwen2.5:14b by default), no API keys required
+- **Clean `src/fundpilot/` package layout** with `pyproject.toml`, unified configuration (`MonitorSettings`), atomic JSON persistence, timezone-safe UTC timestamps, and structured logging.
+- **Concurrent market polling** (`ThreadPoolExecutor`) + TTL snapshot reuse for fast Web/CLI responses.
+- **Unified symbol resolution** shared across price polling, K-line `/api/history/{ticker}`, and static chart generation (properly maps UK UCITS tickers like `VUAG` → `VUAG.L`, `HMWS` → `HMWO.L`).
+- **Dual AI Q&A modes in Web & CLI**:
+  - **Fast Router**: PyTorch character n-gram MLP + regex fallback routes queries to `overlap` / `compare` / `portfolio` / `ask` tools.
+  - **3-Layer Agent**: `Planner → Executor (DAG + cached retries) → Critic (bilingual rules + LLM)`.
+- **Modular frontend**: separated `index.html`, `styles.css`, and `app.js` with ticker filtering, mode switching, TradingView Lightweight Charts, and incremental WebSocket updates.
 
 ---
 
@@ -27,287 +20,131 @@ FundPilot fetches live market data, evaluates technical signals, generates AI co
 
 ```
 fundpilot/
-├── api/
-│   └── server.py            # FastAPI backend — REST + WebSocket endpoints
-│
-├── frontend/
-│   └── index.html           # Single-page web app (vanilla JS, TradingView Charts, dark theme)
-│
-├── agent/
-│   ├── event_agent.py       # Core AI agent (monitor + Q&A)
-│   ├── planner.py           # Decomposes user questions into subtasks
-│   ├── executor.py          # Executes subtasks (tools + LLM interpretation)
-│   ├── critic.py            # Validates AI answers against raw data
-│   └── orchestrator.py      # 3-layer controller: plan → execute → verify
-│
-├── core/
-│   ├── llm.py               # Ollama API client
-│   ├── prompts.py           # Bilingual prompt builders (zh/en)
-│   ├── router.py            # Intent dispatcher (ML + regex fallback)
-│   └── intent_classifier.py # PyTorch inference wrapper
-│
-├── providers/
-│   ├── price_provider.py    # yfinance wrapper with auto symbol resolution
-│   └── static_provider.py  # ETF profile loader
-│
-├── monitors/
-│   └── price_poller.py      # Poll all watchlist tickers → snapshot
-│
-├── rules/
-│   ├── trigger_rules.py     # Event detection (price moves, reversals, stale data)
-│   └── recommendation_rules.py  # Technical scoring → buy/hold/sell signals
-│
-├── tools/
-│   ├── overlap.py           # ETF holdings overlap estimation
-│   ├── compare.py           # Side-by-side ETF comparison
-│   ├── portfolio.py         # Portfolio composition analysis
-│   ├── chart.py             # Candlestick chart generation (mplfinance)
-│   ├── price_tool.py        # On-demand price lookup helper
-│   ├── generate_training_data.py  # Generates intent classifier training set
-│   └── train_intent_classifier.py # PyTorch MLP training script
-│
-├── normalizers/
-│   └── etf_normalizer.py    # Normalises raw yfinance ETF data into a standard schema
-│
-├── notifiers/
-│   └── console_notifier.py  # Prints formatted alert messages to the console
-│
-├── models/
-│   └── schemas.py           # Pydantic / dataclass schemas shared across modules
-│
-├── tests/
-│   ├── test_recommendation_rules.py
-│   ├── test_router.py
-│   └── test_trigger_rules.py
-│
+├── pyproject.toml
+├── start_agent.bat                 # Dynamic Windows launcher (no hardcoded paths)
+├── main.py / web_main.py           # Backward-compatible entry wrappers
+├── run_monitor_loop.py / once.py   # Backward-compatible monitor wrappers
 ├── data/
-│   ├── watchlist.json       # Your asset watchlist (edit to customise)
-│   └── etfs.json            # ETF static profile data
-│
-├── web_main.py              # Web dashboard entry point (FastAPI + browser open)
-├── run_monitor_loop.py      # Continuous background monitoring loop
-├── run_monitor_once.py      # Run a single monitor cycle and print results (debug helper)
-├── main.py                  # CLI entry point
-└── start_agent.bat          # Windows one-click launcher
+│   ├── watchlist.json              # Customisable asset watchlist
+│   └── etfs.json                   # Static ETF metadata
+├── frontend/
+│   ├── index.html                  # Semantic dashboard layout
+│   ├── styles.css                  # Dark theme styles
+│   └── app.js                      # Modular client (i18n, Charts, WS, API)
+├── src/fundpilot/
+│   ├── config.py                   # Paths, MonitorSettings, UTC time, atomic JSON, logging
+│   ├── schemas.py                  # TypedDict data contracts
+│   ├── utils/json_extract.py       # Balanced JSON extractor for LLM outputs
+│   ├── data/
+│   │   ├── static_provider.py      # ETF profile loader & normalizer
+│   │   └── price_provider.py       # Symbol resolution, concurrent quotes, OHLCV bars
+│   ├── analytics/
+│   │   ├── index_taxonomy.py       # Single source of truth for index families & overlaps
+│   │   ├── overlap.py              # Pairwise ETF overlap analysis
+│   │   ├── compare.py              # Side-by-side ETF comparison
+│   │   ├── portfolio.py            # Portfolio composition & concentration warnings
+│   │   └── chart.py                # mplfinance K-line charts & trend summaries
+│   ├── rules/
+│   │   ├── trigger_rules.py        # Event alerts (moves, reversals, stale data, heartbeat)
+│   │   └── recommendation_rules.py # Technical scoring → buy/hold/sell signals
+│   ├── ml/
+│   │   ├── model.py                # Shared n-gram encoder & PyTorch MLP definition
+│   │   ├── classifier.py           # Thread-safe inference singleton
+│   │   ├── router.py               # ML + regex intent router
+│   │   ├── dataset_gen.py          # Stratified train/test dataset generator
+│   │   └── train.py                # Model training & regex baseline benchmark
+│   ├── llm/
+│   │   ├── client.py               # Pooled Ollama HTTP client + meta-commentary cleanup
+│   │   └── prompts.py              # Full bilingual (zh/en) prompt builders
+│   ├── agent/
+│   │   ├── event_agent.py          # Single-turn Q&A and monitor summary agent
+│   │   ├── planner.py              # Subtask planner
+│   │   ├── executor.py             # Topological DAG executor
+│   │   ├── critic.py               # Rule + LLM fact-checker
+│   │   └── orchestrator.py         # 3-layer agent controller
+│   ├── monitor/
+│   │   ├── poller.py               # Concurrent poller + TTL snapshot cache
+│   │   ├── notifier.py             # Console + Windows toast notifications
+│   │   └── loop.py                 # Single-shot inspection & continuous monitor loop
+│   ├── api/
+│   │   ├── schemas.py              # FastAPI Pydantic request schemas
+│   │   ├── process_manager.py      # Thread-safe monitor subprocess manager
+│   │   ├── server.py               # REST + smart WebSocket FastAPI app
+│   │   └── runner.py               # Uvicorn launcher
+│   └── cli.py                      # Unified argparse CLI
+└── tests/                          # Unit & integration test suite
 ```
 
 ---
 
 ## Quickstart
 
-### Prerequisites
+### 1. Prerequisites
 
-1. **Python 3.10+**
-2. **Ollama** — download from [ollama.com](https://ollama.com)
-3. Pull the model and start the server:
+- Python 3.10+ (or `uv`)
+- [Ollama](https://ollama.com) running locally with a model pulled:
 
 ```bash
 ollama pull qwen2.5:14b
-ollama serve          # keep this window open
+ollama serve
 ```
 
-### Install
+### 2. Install
 
 ```bash
-git clone https://github.com/xdbt0686/fundpilot.git
-cd fundpilot
+# Using uv (recommended)
+uv venv
+uv pip install -e ".[all]"
+
+# Or standard pip
 python -m venv .venv
-.venv\Scripts\activate        # Windows
-pip install fastapi uvicorn yfinance requests mplfinance torch
+.venv\Scripts\activate
+pip install -e ".[all]"
 ```
 
-### Train the intent classifier
-
-Required on first run (model files are not checked in):
+### 3. Train the Intent Classifier (optional — regex fallback works out of the box)
 
 ```bash
-python tools/generate_training_data.py
-python tools/train_intent_classifier.py
+python main.py train-intent
 ```
 
-Trains in ~1 second on a consumer GPU. Outputs to `data/intent_model/`.
-
-### Run
-
-**Option A — Double-click launcher (Windows)**
-
-```
-start_agent.bat
-```
-
-Choose from the menu:
-
-| # | Mode |
-|---|------|
-| 1 | Dashboard + Monitor loop (recommended) |
-| 2 | Agent chat (3-layer AI) |
-| 3 | Buy recommendations |
-| 4 | Dashboard only |
-| 5 | Monitor loop only |
-| 6 | Overlap analysis |
-| 7 | Portfolio analysis |
-
-**Option B — CLI**
+### 4. Run
 
 ```bash
-# Web dashboard (opens browser automatically)
-python web_main.py [--port 8765] [--host 127.0.0.1]
+# Web dashboard (opens http://127.0.0.1:8765)
+python web_main.py
 
-# 3-layer AI agent Q&A
-python main.py agent
-
-# Buy/hold/sell recommendations
-python main.py recommend
-
-# ETF overlap analysis
-python main.py overlap
-
-# Portfolio analysis
-python main.py portfolio
-
-# Continuous monitoring loop
-python main.py loop
+# Or via installed CLI entry points
+fundpilot dashboard
+fundpilot ask "VUAG和CSP1重叠高吗？"
+fundpilot agent "帮我全面分析一下组合集中度和今天走势"
+fundpilot recommend
+fundpilot overlap
+fundpilot compare VUAG CSP1
+fundpilot portfolio
+fundpilot chart VUAG 3mo
+fundpilot monitor
+fundpilot loop
 ```
 
----
-
-## Web Dashboard
-
-Open `http://localhost:8765` after launching. The interface has four panels:
-
-| Panel | Contents |
-|-------|----------|
-| AI Output | AI analysis and Q&A responses |
-| Controls | Ask a question, run inspection, get recommendations, start/stop monitor |
-| K-Line Chart | Interactive TradingView candlestick chart — click any row in the data table to load |
-| Market Data | Live price table with change % and alert highlights |
-
-### K-Line Chart
-
-Click any ticker row in the data table to load its candlestick chart. Use the period buttons to switch between **1M / 3M / 6M / 1Y / 2Y**. Data is fetched from `/api/history/{ticker}` and rendered client-side via TradingView Lightweight Charts.
-
-### Language Toggle
-
-Click **EN / 中文** in the header to switch all UI text and AI-generated responses between English and Chinese. The language parameter is forwarded to both the LLM prompt and the signal-scoring labels.
-
-### Monitor Control
-
-Use **Start Monitor** / **Stop Monitor** buttons in the dashboard to manage the background polling loop without leaving the browser.
-
----
-
-## Intent Classifier
-
-User questions are automatically routed to the correct tool using a two-stage classifier:
-
-1. **PyTorch MLP** — character n-gram features (unigram + bigram + trigram) → embedding → mean-pool → 2-layer MLP
-   Trained on 390 labelled examples across 4 intents (`overlap`, `compare`, `portfolio`, `ask`)
-
-2. **Regex fallback** — activates when ML confidence < 60% or model is not loaded
-
-### Benchmark (59-sample held-out test set)
-
-| Method | Correct | Accuracy | Main failure mode |
-|---|---|---|---|
-| Regex keyword matching | 44 / 59 | 74.6% | Paraphrased and cross-lingual queries |
-| PyTorch n-gram MLP | 53 / 59 | **89.8%** | Semantically ambiguous queries |
-| **Improvement** | **+9** | **+15.3 pp** | |
-
-The classifier handles natural-language paraphrases that regex cannot match, e.g.:
-- "帮我看看有没有买了差不多东西的ETF" → correctly routed to `overlap` (no keyword "重叠")
-- "find duplicate stocks across my ETFs" → correctly routed to `overlap` (English, no Chinese patterns)
-
-To retrain after adding new examples:
+### 5. Run Tests
 
 ```bash
-python tools/generate_training_data.py
-python tools/train_intent_classifier.py
+pytest
 ```
 
 ---
 
-## Customising the Watchlist
+## Configuration
 
-Edit `data/watchlist.json`. Any ticker supported by Yahoo Finance works:
-
-```json
-{
-  "tickers": [
-    "VUAG", "CSP1", "SWDA",
-    "AAPL", "NVDA",
-    "BTC-USD",
-    "^GSPC",
-    "BP.L"
-  ]
-}
-```
-
-| Format | Example | Asset type |
-|--------|---------|------------|
-| Plain ticker | `AAPL`, `MSFT` | US stocks / ETFs |
-| `.L` suffix | `BP.L`, `VUAG.L` | London Stock Exchange |
-| `^` prefix | `^GSPC`, `^FTSE` | Indices |
-| `-USD` suffix | `BTC-USD`, `ETH-USD` | Crypto |
-| `.HK` suffix | `0700.HK` | Hong Kong stocks |
-
----
-
-## Monitoring Settings
-
-Create `data/monitor_settings.json` to override defaults:
-
-```json
-{
-  "poll_interval_seconds": 300,
-  "ai_cooldown_minutes": 10,
-  "heartbeat_minutes": 30,
-  "daily_move_alert_pct": 1.5,
-  "daily_move_strong_pct": 3.0,
-  "reversal_pct": 1.0,
-  "stale_data_minutes": 20
-}
-```
-
----
-
-## Data Source
-
-All market data comes from **Yahoo Finance** via the `yfinance` library.
-
-| Asset type | Delay | Notes |
-|-----------|-------|-------|
-| US stocks / ETFs | ~15 min | Standard Yahoo free-tier delay |
-| UK stocks / ETFs | ~15 min | Same |
-| Indices (`^GSPC` etc.) | Real-time | Free on Yahoo |
-| Crypto (`BTC-USD` etc.) | Real-time | Free on Yahoo |
-
----
-
-## LLM Configuration
-
-Default model: `qwen2.5:14b` (runs locally via Ollama, recommended for RTX 4060 / 8 GB VRAM)
-
-To switch models:
-
-```bash
-set OLLAMA_MODEL=qwen2.5:7b    # lighter, faster
-set OLLAMA_MODEL=llama3.1:8b   # alternative architecture
-```
-
-To store models on a non-system drive:
-
-```bash
-setx OLLAMA_MODELS "D:\ollama\models"
-# restart Ollama after setting
-```
-
-Configure a remote Ollama instance:
-
-```bash
-set OLLAMA_BASE_URL=http://192.168.1.100:11434
-```
-
----
+- **Watchlist**: edit `data/watchlist.json` (hot-reloaded on every monitor cycle).
+- **Monitor thresholds**: create `data/monitor_settings.json` to override `MonitorSettings` defaults (`poll_interval_seconds`, `ai_cooldown_minutes`, `heartbeat_minutes`, `daily_move_alert_pct`, `daily_move_strong_pct`, `reversal_pct`, `stale_data_minutes`, `poll_max_workers`, `snapshot_ttl_seconds`).
+- **Environment variables**:
+  - `OLLAMA_BASE_URL` (default `http://localhost:11434`)
+  - `OLLAMA_MODEL` (default `qwen2.5:14b`)
+  - `OLLAMA_TIMEOUT` (optional float seconds)
+  - `FUNDPILOT_LOG_LEVEL` (default `INFO`)
+  - `FUNDPILOT_HOME` (optional project root override)
 
 ## License
 

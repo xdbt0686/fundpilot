@@ -1,0 +1,194 @@
+"""Centralized configuration, paths, time utilities, atomic JSON I/O, and logging."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+# ── Paths ─────────────────────────────────────────────────────────────────────
+
+def _resolve_project_root() -> Path:
+    env_home = os.getenv("FUNDPILOT_HOME")
+    if env_home:
+        return Path(env_home).expanduser().resolve()
+    # src/fundpilot/config.py -> parents[2] == repo root
+    candidate = Path(__file__).resolve().parents[2]
+    if (candidate / "data").exists() or (candidate / "pyproject.toml").exists():
+        return candidate
+    return Path.cwd().resolve()
+
+
+BASE_DIR: Path = _resolve_project_root()
+DATA_DIR: Path = BASE_DIR / "data"
+FRONTEND_DIR: Path = BASE_DIR / "frontend"
+CHARTS_DIR: Path = DATA_DIR / "charts"
+INTENT_MODEL_DIR: Path = DATA_DIR / "intent_model"
+
+ETFS_FILE: Path = DATA_DIR / "etfs.json"
+WATCHLIST_FILE: Path = DATA_DIR / "watchlist.json"
+LAST_SNAPSHOT_FILE: Path = DATA_DIR / "last_snapshot.json"
+PRICE_CACHE_FILE: Path = DATA_DIR / "price_cache.json"
+MONITOR_STATE_FILE: Path = DATA_DIR / "monitor_state.json"
+MONITOR_SETTINGS_FILE: Path = DATA_DIR / "monitor_settings.json"
+
+DEFAULT_WATCHLIST: list[str] = ["VUAG", "CSP1", "SWDA", "HMWS", "VWRP", "VWRL"]
+
+# ── LLM Configuration ─────────────────────────────────────────────────────────
+
+def get_ollama_base_url() -> str:
+    return os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
+
+
+def get_ollama_model() -> str:
+    return os.getenv("OLLAMA_MODEL", "qwen2.5:14b")
+
+
+def get_ollama_timeout() -> float | None:
+    raw = os.getenv("OLLAMA_TIMEOUT", "").strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+# ── Monitor Settings ──────────────────────────────────────────────────────────
+
+class MonitorSettings(BaseModel):
+    """Single source of truth for monitoring & alert thresholds."""
+
+    poll_interval_seconds: int = Field(default=300, ge=5)
+    ai_cooldown_minutes: int = Field(default=10, ge=0)
+    heartbeat_minutes: int = Field(default=30, ge=1)
+    daily_move_alert_pct: float = Field(default=1.5, ge=0.0)
+    daily_move_strong_pct: float = Field(default=3.0, ge=0.0)
+    stale_data_minutes: int = Field(default=20, ge=1)
+    reversal_pct: float = Field(default=1.0, ge=0.0)
+    poll_max_workers: int = Field(default=8, ge=1, le=32)
+    snapshot_ttl_seconds: int = Field(default=60, ge=0)
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump()
+
+
+DEFAULT_SETTINGS: dict[str, Any] = MonitorSettings().to_dict()
+
+
+# ── Time Utilities (Timezone-safe UTC) ────────────────────────────────────────
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def utc_now_iso() -> str:
+    return utc_now().isoformat(timespec="seconds")
+
+
+def parse_iso_utc(ts: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp and normalize to timezone-aware UTC.
+
+    Naive timestamps are treated as UTC so subtraction never raises TypeError.
+    """
+    if not ts or not isinstance(ts, str):
+        return None
+    raw = ts.strip()
+    if not raw:
+        return None
+    try:
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def minutes_between(old_ts: str | None, new_ts: str | None) -> float | None:
+    """Return elapsed minutes between two ISO timestamps (new_ts - old_ts)."""
+    a = parse_iso_utc(old_ts)
+    b = parse_iso_utc(new_ts)
+    if a is None or b is None:
+        return None
+    return (b - a).total_seconds() / 60.0
+
+
+# ── Atomic JSON I/O ───────────────────────────────────────────────────────────
+
+def load_json(path: Path, default: Any = None) -> Any:
+    if not path.exists():
+        return default
+    try:
+        content = path.read_text(encoding="utf-8").strip()
+        if not content:
+            return default
+        return json.loads(content)
+    except Exception:
+        return default
+
+
+def save_json(path: Path, data: Any) -> None:
+    """Atomically write JSON to disk to prevent partial reads by concurrent consumers."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+# ── Watchlist & Settings Loaders ──────────────────────────────────────────────
+
+def load_watchlist(path: Path = WATCHLIST_FILE) -> list[str]:
+    data = load_json(path, {})
+    items: list[Any] = []
+    if isinstance(data, dict):
+        raw = data.get("tickers") or data.get("watchlist") or []
+        if isinstance(raw, list):
+            items = raw
+    elif isinstance(data, list):
+        items = data
+
+    cleaned = list(dict.fromkeys(str(x).upper().strip() for x in items if str(x).strip()))
+    return cleaned if cleaned else list(DEFAULT_WATCHLIST)
+
+
+def load_settings(path: Path = MONITOR_SETTINGS_FILE) -> dict[str, Any]:
+    overrides = load_json(path, {})
+    merged = dict(DEFAULT_SETTINGS)
+    if isinstance(overrides, dict):
+        merged.update(overrides)
+    try:
+        return MonitorSettings.model_validate(merged).to_dict()
+    except Exception:
+        return merged
+
+
+# ── Logging Setup ─────────────────────────────────────────────────────────────
+
+def setup_logging(level: str | None = None) -> None:
+    resolved = (level or os.getenv("FUNDPILOT_LOG_LEVEL", "INFO")).upper()
+    root = logging.getLogger()
+    if root.handlers:
+        root.setLevel(resolved)
+        return
+    logging.basicConfig(
+        level=resolved,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
