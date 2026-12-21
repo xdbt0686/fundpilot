@@ -48,6 +48,7 @@ data/intent_train.jsonl
 data/intent_test.jsonl
 data/intent_model/
 data/rag_index/
+.cache/
 
 # Local reports (not for version control)
 *代码详解报告*.md

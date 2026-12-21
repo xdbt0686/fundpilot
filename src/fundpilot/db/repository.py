@@ -6,10 +6,16 @@ import json
 import math
 from typing import Any
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import delete, desc, func, select
 
 from fundpilot.config import parse_iso_utc, utc_now
-from fundpilot.db.models import AgentRun, AlertRecord, PriceSnapshot, RagDocumentRecord
+from fundpilot.db.models import (
+    AgentRun,
+    AlertRecord,
+    FocusTicker,
+    PriceSnapshot,
+    RagDocumentRecord,
+)
 from fundpilot.db.session import DatabaseManager, get_db_manager
 
 
@@ -286,3 +292,39 @@ class FundPilotRepository:
             }
             for r in rows
         ]
+
+    # ── Focus / Starred Tickers ───────────────────────────────────────────────
+
+    async def list_focus_tickers(self) -> list[str]:
+        async with self.db.session() as sess:
+            stmt = select(FocusTicker.ticker).order_by(FocusTicker.created_at)
+            rows = (await sess.execute(stmt)).scalars().all()
+        return [str(t).upper() for t in rows]
+
+    async def toggle_focus_ticker(self, ticker: str, focused: bool | None = None) -> tuple[bool, list[str]]:
+        """Toggle (or explicitly set) focus status for a ticker; returns (is_focused, all_focused)."""
+        norm = ticker.upper().strip()
+        if not norm:
+            return False, await self.list_focus_tickers()
+
+        async with self.db.session() as sess:
+            existing = (
+                await sess.execute(select(FocusTicker).where(FocusTicker.ticker == norm))
+            ).scalar_one_or_none()
+
+            should_focus = (existing is None) if focused is None else focused
+            if should_focus and existing is None:
+                sess.add(FocusTicker(ticker=norm, created_at=utc_now()))
+            elif not should_focus and existing is not None:
+                await sess.delete(existing)
+
+        return should_focus, await self.list_focus_tickers()
+
+    async def set_focus_tickers(self, tickers: list[str]) -> list[str]:
+        cleaned = list(dict.fromkeys(t.upper().strip() for t in tickers if t.strip()))
+        async with self.db.session() as sess:
+            await sess.execute(delete(FocusTicker))
+            now = utc_now()
+            if cleaned:
+                sess.add_all([FocusTicker(ticker=t, created_at=now) for t in cleaned])
+        return cleaned

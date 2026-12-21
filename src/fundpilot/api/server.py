@@ -24,6 +24,7 @@ from fundpilot.api.process_manager import MonitorProcessManager
 from fundpilot.api.schemas import (
     AskRequest,
     ChartRequest,
+    FocusTickersRequest,
     InspectRequest,
     RagIngestRequest,
     RecommendRequest,
@@ -135,6 +136,23 @@ def create_app(
     async def get_watchlist():
         return {"tickers": load_watchlist()}
 
+    @application.get("/api/focus")
+    async def get_focus_tickers():
+        return {"tickers": await repo.list_focus_tickers()}
+
+    @application.post("/api/focus/{ticker}/toggle")
+    async def toggle_focus_ticker(ticker: str):
+        norm = ticker.upper().strip()
+        if not norm:
+            raise HTTPException(400, "ticker cannot be empty")
+        focused, all_focused = await repo.toggle_focus_ticker(norm)
+        return {"ticker": norm, "focused": focused, "tickers": all_focused}
+
+    @application.put("/api/focus")
+    async def put_focus_tickers(req: FocusTickersRequest):
+        saved = await repo.set_focus_tickers(req.tickers)
+        return {"tickers": saved}
+
     @application.get("/api/settings")
     async def get_settings():
         return load_settings()
@@ -152,6 +170,8 @@ def create_app(
                 poll_once, watchlist, persist_cache=True, persist_snapshot=True
             )
             await repo.save_poll_snapshot(snapshot)
+            # Invalidate semantic cache so subsequent Q&A reflects freshly polled prices
+            _get_cache().clear()
             return snapshot
         except Exception as exc:
             logger.exception("Refresh snapshot failed")
@@ -421,6 +441,7 @@ def create_app(
                     }
 
                 route = Router(watchlist).route(question, poll)
+                rag_hits = (route.get("extra_context", {}).get("rag_evidence") or {}).get("hits", [])
                 _push(
                     {
                         "type": "route",
@@ -428,6 +449,15 @@ def create_app(
                         "tickers": route.get("tickers", []),
                     }
                 )
+                if rag_hits:
+                    _push(
+                        {
+                            "type": "rag_hits",
+                            "id": "route",
+                            "count": len(rag_hits),
+                            "hits": rag_hits[:5],
+                        }
+                    )
                 agent = EventAgent()
                 chunks: list[str] = []
                 for delta in agent.stream_user_question(
@@ -444,6 +474,7 @@ def create_app(
                     "mode": "fast",
                     "intent": route.get("intent", "ask"),
                     "ai_text": final_text,
+                    "rag_hits": rag_hits[:5],
                     "snapshot": poll,
                 }
 

@@ -40,6 +40,26 @@ def test_watchlist_and_settings():
         assert settings.json()["poll_interval_seconds"] >= 5
 
 
+def test_focus_tickers_crud_and_toggle():
+    with TestClient(_make_test_app()) as client:
+        assert client.get("/api/focus").json()["tickers"] == []
+
+        r1 = client.post("/api/focus/vuag/toggle")
+        assert r1.status_code == 200
+        assert r1.json() == {"ticker": "VUAG", "focused": True, "tickers": ["VUAG"]}
+
+        r2 = client.post("/api/focus/nvda/toggle")
+        assert r2.json()["tickers"] == ["VUAG", "NVDA"]
+
+        r3 = client.post("/api/focus/VUAG/toggle")
+        assert r3.json() == {"ticker": "VUAG", "focused": False, "tickers": ["NVDA"]}
+
+        r4 = client.put("/api/focus", json={"tickers": ["aapl", "VUAG", "aapl"]})
+        assert r4.status_code == 200
+        assert r4.json()["tickers"] == ["AAPL", "VUAG"]
+        assert client.get("/api/focus").json()["tickers"] == ["AAPL", "VUAG"]
+
+
 def test_history_uses_symbol_resolution():
     mock_bars = [
         {"time": "2026-01-02", "open": 90.0, "high": 91.0, "low": 89.5, "close": 90.8, "volume": 1000}

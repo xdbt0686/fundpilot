@@ -61,28 +61,53 @@ def build_etf_profile_documents() -> list[SourceDocument]:
     return docs
 
 
+def _extract_pdf_text(path: Path) -> str:
+    """Extract page-annotated text from a financial PDF factsheet/report using pypdf."""
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        logger.debug("pypdf not installed; skipping PDF file %s", path)
+        return ""
+
+    reader = PdfReader(str(path))
+    pages: list[str] = []
+    for page_idx, page in enumerate(reader.pages, start=1):
+        raw = (page.extract_text() or "").strip()
+        if not raw:
+            continue
+        # Normalize excessive horizontal whitespace while preserving line/table rows
+        lines = [" ".join(line.split()) for line in raw.splitlines() if line.strip()]
+        if lines:
+            pages.append(f"## Page {page_idx}\n" + "\n".join(lines))
+    return "\n\n".join(pages)
+
+
 def load_local_markdown_documents(docs_dir: Path = DOCS_DIR) -> list[SourceDocument]:
-    """Ingest user-provided Markdown or plain-text notes/factsheets from data/docs/."""
+    """Ingest user-provided Markdown, plain-text, and PDF factsheets from data/docs/."""
     if not docs_dir.exists():
         return []
     docs: list[SourceDocument] = []
     for path in sorted(docs_dir.glob("**/*")):
-        if not path.is_file() or path.suffix.lower() not in {".md", ".txt"}:
+        if not path.is_file():
+            continue
+        suffix = path.suffix.lower()
+        if suffix not in {".md", ".txt", ".pdf"}:
             continue
         try:
-            text = path.read_text(encoding="utf-8").strip()
+            text = _extract_pdf_text(path) if suffix == ".pdf" else path.read_text(encoding="utf-8").strip()
             if not text:
                 continue
             title = path.stem.replace("_", " ").replace("-", " ").strip()
             mtime_iso = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat(
                 timespec="seconds"
             )
+            source_tag = "local_pdf" if suffix == ".pdf" else "local_doc"
             docs.append(
                 SourceDocument(
-                    doc_id=make_doc_id("local_doc", str(path.relative_to(docs_dir))),
+                    doc_id=make_doc_id(source_tag, str(path.relative_to(docs_dir))),
                     title=title,
                     content=text,
-                    source="local_doc",
+                    source=source_tag,
                     ticker=None,
                     url=str(path),
                     published_at=mtime_iso,

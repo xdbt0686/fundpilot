@@ -16,7 +16,7 @@
       <span id="brand-sub" data-i18n="brand_sub">AI 基金监控</span>
     </div>
     <div id="header-right">
-      <div id="metrics-pill" class="meta-badge hidden" title="Agent Observability Metrics"></div>
+      <button type="button" id="metrics-pill" class="meta-badge clickable" title="View Runs, Alerts & RAG Telemetry">Telemetry</button>
       <div id="monitor-badge">
         <div class="dot" id="monitor-dot"></div>
         <span id="monitor-status-text" data-i18n="monitor_not_started">未启动</span>
@@ -40,6 +40,10 @@
       <div class="panel-body">
         <div id="agent-trace" class="agent-trace hidden"></div>
         <div id="ai-output"></div>
+        <details id="rag-sources" class="rag-sources hidden" open>
+          <summary id="rag-sources-summary">Sources</summary>
+          <div id="rag-sources-list" class="rag-sources-list"></div>
+        </details>
       </div>
     </section>
 
@@ -88,6 +92,8 @@
 
         <div class="btn-row">
           <button type="button" class="btn btn-primary" id="btn-recommend" data-i18n="btn_recommend">智能评分</button>
+          <button type="button" class="btn btn-neutral" id="btn-focus-ask" data-i18n="btn_focus_ask">分析重点关注</button>
+          <button type="button" class="btn btn-neutral" id="btn-rag-ingest" data-i18n="btn_rag_ingest">更新知识库</button>
         </div>
 
       </div>
@@ -124,6 +130,7 @@
       <div class="panel-header">
         <span class="panel-title" data-i18n="frame_data">实时数据</span>
         <div class="panel-meta data-meta">
+          <button type="button" id="btn-focus-only" class="btn-chip" data-i18n="focus_only">★ 仅看重点</button>
           <input
             type="search"
             id="ticker-filter"
@@ -138,6 +145,7 @@
           <table id="data-table">
             <thead>
               <tr>
+                <th class="col-star" title="Focus">★</th>
                 <th data-i18n="col_ticker">代码</th>
                 <th data-i18n="col_latest">最新价</th>
                 <th data-i18n="col_prev">前收盘</th>
@@ -157,6 +165,23 @@
     <span id="status-msg" data-i18n="statusbar_ready">就绪</span>
     <span id="clock"></span>
   </footer>
+
+  <!-- Observability & History Modal -->
+  <div id="obs-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <span class="panel-title" data-i18n="obs_title">系统可观测性与历史记录</span>
+        <button type="button" id="obs-close" class="btn btn-neutral btn-xs">✕</button>
+      </div>
+      <div class="modal-tabs">
+        <button type="button" class="obs-tab active" data-tab="runs" data-i18n="obs_tab_runs">Agent 运行记录</button>
+        <button type="button" class="obs-tab" data-tab="alerts" data-i18n="obs_tab_alerts">告警历史</button>
+        <button type="button" class="obs-tab" data-tab="rag" data-i18n="obs_tab_rag">RAG & 缓存统计</button>
+      </div>
+      <div id="obs-summary" class="obs-summary"></div>
+      <div id="obs-content" class="obs-content"></div>
+    </div>
+  </div>
 
 </div>
 <script src="/static/app.js"></script>

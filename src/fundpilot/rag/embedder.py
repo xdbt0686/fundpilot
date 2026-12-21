@@ -117,7 +117,10 @@ class SentenceTransformerEmbedder(BaseEmbedder):
             device=self.device,
             model_kwargs=model_kwargs or None,
         )
-        dim = self._model.get_sentence_embedding_dimension()
+        dim_fn = getattr(self._model, "get_embedding_dimension", None) or getattr(
+            self._model, "get_sentence_embedding_dimension", None
+        )
+        dim = dim_fn() if callable(dim_fn) else None
         if dim:
             self.dim = int(dim)
 

@@ -30,6 +30,18 @@
       btn_q1: "谁最值得盯",
       btn_q2: "差异对比",
       btn_recommend: "智能评分",
+      btn_focus_ask: "分析重点关注",
+      focus_only: "★ 仅看重点",
+      focus_empty_hint: "请先在右下角表格中点击 ☆ 标星选择重点关注标的",
+      focus_ask_template: "请重点分析我标星关注的标的：{tickers}，总结它们的今日表现、技术强弱、持仓重叠及需要警惕的风险。",
+      btn_rag_ingest: "更新知识库",
+      rag_ingesting: "正在抓取新闻并重建 Hybrid RAG 索引…",
+      rag_ingest_done: "知识库已更新",
+      rag_ingest_fail: "知识库更新失败",
+      obs_title: "系统可观测性与历史记录",
+      obs_tab_runs: "Agent 运行记录",
+      obs_tab_alerts: "告警历史",
+      obs_tab_rag: "RAG & 缓存统计",
       snapshot_none: "暂无快照",
       snapshot_label: "快照：{t}",
       col_ticker: "代码",
@@ -91,6 +103,18 @@
       btn_q1: "Who to Watch",
       btn_q2: "Compare ETFs",
       btn_recommend: "Recommend",
+      btn_focus_ask: "Analyze Focused",
+      focus_only: "★ Focus Only",
+      focus_empty_hint: "Click ☆ next to any ticker in the table to star your focus list first",
+      focus_ask_template: "Focus on my starred assets: {tickers}. Summarize their latest price moves, technical momentum, overlap, and key risks.",
+      btn_rag_ingest: "Sync RAG KB",
+      rag_ingesting: "Ingesting news & rebuilding Hybrid RAG index…",
+      rag_ingest_done: "Knowledge base synced",
+      rag_ingest_fail: "RAG ingest failed",
+      obs_title: "Observability & History",
+      obs_tab_runs: "Agent Runs",
+      obs_tab_alerts: "Alert History",
+      obs_tab_rag: "RAG & Cache Stats",
       snapshot_none: "No snapshot",
       snapshot_label: "Snapshot: {t}",
       col_ticker: "Ticker",
@@ -135,6 +159,8 @@
     selectedTicker: null,
     currentPeriod: "3mo",
     filterText: "",
+    focusOnly: false,
+    focusSet: new Set(),
     lastSnapshot: null,
     lastMonitor: { running: false, pid: null, status: "not_started" },
     alertsByTicker: {},
@@ -149,7 +175,13 @@
     aiStatus: $("ai-status"),
     aiBadge: $("ai-badge"),
     agentTrace: $("agent-trace"),
+    ragSources: $("rag-sources"),
+    ragSourcesSummary: $("rag-sources-summary"),
+    ragSourcesList: $("rag-sources-list"),
     metricsPill: $("metrics-pill"),
+    obsModal: $("obs-modal"),
+    obsSummary: $("obs-summary"),
+    obsContent: $("obs-content"),
     tableBody: $("table-body"),
     snapshotMeta: $("snapshot-meta"),
     monitorDot: $("monitor-dot"),
@@ -202,6 +234,38 @@
   function clearTrace() {
     el.agentTrace.innerHTML = "";
     el.agentTrace.classList.add("hidden");
+    el.ragSourcesList.innerHTML = "";
+    el.ragSources.classList.add("hidden");
+  }
+
+  function renderRagSources(hits) {
+    if (!Array.isArray(hits) || !hits.length) return;
+    el.ragSources.classList.remove("hidden");
+    el.ragSourcesSummary.textContent =
+      state.lang === "en"
+        ? `Retrieved Evidence (${hits.length} passages)`
+        : `检索证据来源（共 ${hits.length} 条）`;
+    el.ragSourcesList.innerHTML = hits
+      .map((h) => {
+        const cite = escapeHtml(h.citation || "");
+        const ticker = h.ticker ? `[${escapeHtml(h.ticker)}] ` : "";
+        const title = escapeHtml(h.title || "Untitled");
+        const titleHtml = h.url && /^https?:\/\//i.test(h.url)
+          ? `<a href="${escapeHtml(h.url)}" target="_blank" rel="noopener noreferrer">${title}</a>`
+          : title;
+        const score = h.rerank_score != null ? `rerank:${Number(h.rerank_score).toFixed(3)}` : `score:${Number(h.score || 0).toFixed(3)}`;
+        const pub = h.published_at ? ` · ${formatShortTime(h.published_at)}` : "";
+        const snippet = escapeHtml(String(h.text || "").slice(0, 220));
+        return `
+          <div class="rag-card">
+            <div class="rag-card-head">
+              <span class="rag-card-title">${cite} ${ticker}${titleHtml}</span>
+              <span class="rag-card-meta">${escapeHtml(h.source || "")}${pub} · ${score}</span>
+            </div>
+            ${snippet ? `<div class="rag-card-snippet">${snippet}</div>` : ""}
+          </div>`;
+      })
+      .join("");
   }
 
   function upsertTraceChip(key, label, status = "running") {
@@ -219,16 +283,106 @@
   async function refreshMetrics() {
     try {
       const m = await apiJson("/api/metrics");
-      if (!m || !m.total_runs) return;
-      const parts = [`Runs ${m.total_runs}`];
+      if (!m) return;
+      const parts = [`Runs ${m.total_runs || 0}`];
       if (m.p95_latency_ms) parts.push(`P95 ${m.p95_latency_ms}ms`);
       if (m.critic_pass_rate != null) {
         parts.push(`Critic ${Math.round(m.critic_pass_rate * 100)}%`);
       }
       el.metricsPill.textContent = parts.join(" · ");
-      el.metricsPill.classList.remove("hidden");
     } catch {
       /* ignore transient metrics fetch failures */
+    }
+  }
+
+  let obsActiveTab = "runs";
+  async function loadObservabilityTab(tab) {
+    obsActiveTab = tab || obsActiveTab;
+    document.querySelectorAll(".obs-tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.tab === obsActiveTab);
+    });
+    el.obsContent.innerHTML = `<div class="obs-row">Loading…</div>`;
+    try {
+      const [metrics, ragStats] = await Promise.all([
+        apiJson("/api/metrics"),
+        apiJson("/api/rag/stats"),
+      ]);
+      el.obsSummary.innerHTML = [
+        `<span>Runs: ${metrics.total_runs}</span>`,
+        `<span>Avg: ${metrics.avg_latency_ms}ms</span>`,
+        `<span>P95: ${metrics.p95_latency_ms}ms</span>`,
+        `<span>Snapshots: ${metrics.persisted_snapshots}</span>`,
+        `<span>RAG Chunks: ${ragStats.retriever.chunk_count} (${ragStats.retriever.vector_backend}/${ragStats.retriever.embedder_device})</span>`,
+        `<span>Cache Hit: ${Math.round((ragStats.semantic_cache.hit_rate || 0) * 100)}%</span>`,
+      ].join("");
+
+      if (obsActiveTab === "runs") {
+        const data = await apiJson("/api/runs?limit=30");
+        const runs = data.runs || [];
+        el.obsContent.innerHTML = runs.length
+          ? runs
+              .map(
+                (r) => `
+              <div class="obs-row">
+                <div class="obs-row-top">
+                  <span>#${r.id} · ${escapeHtml(r.mode)}${r.intent ? "/" + escapeHtml(r.intent) : ""} · ${r.latency_ms}ms${r.critic_passed != null ? " · Critic:" + (r.critic_passed ? "PASS" : "WARN") : ""}</span>
+                  <span>${escapeHtml(formatShortTime(r.created_at))}</span>
+                </div>
+                <div class="obs-row-body"><strong>Q:</strong> ${escapeHtml(r.question)}\n${escapeHtml(String(r.final_answer || r.error || "").slice(0, 260))}</div>
+              </div>`
+              )
+              .join("")
+          : `<div class="obs-row">No runs recorded yet.</div>`;
+      } else if (obsActiveTab === "alerts") {
+        const data = await apiJson("/api/alerts/history?limit=50");
+        const alerts = data.alerts || [];
+        el.obsContent.innerHTML = alerts.length
+          ? alerts
+              .map(
+                (a) => `
+              <div class="obs-row">
+                <div class="obs-row-top">
+                  <span>[${escapeHtml(a.severity)}] ${escapeHtml(a.ticker || "GLOBAL")} · ${escapeHtml(a.event_type)}</span>
+                  <span>${escapeHtml(formatShortTime(a.created_at))}</span>
+                </div>
+                <div class="obs-row-body"><strong>${escapeHtml(a.title)}</strong> — ${escapeHtml(a.message)}</div>
+              </div>`
+              )
+              .join("")
+          : `<div class="obs-row">No alert history recorded yet.</div>`;
+      } else {
+        el.obsContent.innerHTML = `
+          <div class="obs-row">
+            <div class="obs-row-top"><span>Hybrid Retriever</span><span>${escapeHtml(ragStats.retriever.vector_backend)}</span></div>
+            <div class="obs-row-body">${escapeHtml(JSON.stringify(ragStats.retriever, null, 2))}</div>
+          </div>
+          <div class="obs-row">
+            <div class="obs-row-top"><span>Semantic Cache</span><span>TTL ${ragStats.semantic_cache.ttl_seconds}s</span></div>
+            <div class="obs-row-body">${escapeHtml(JSON.stringify(ragStats.semantic_cache, null, 2))}</div>
+          </div>`;
+      }
+    } catch (err) {
+      el.obsContent.innerHTML = `<div class="obs-row">Failed to load: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  async function ingestRag() {
+    setBusy(true);
+    setStatus(t("rag_ingesting"));
+    try {
+      const data = await apiJson("/api/rag/ingest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ include_news: true, per_ticker: 3, save_index: true }),
+      });
+      setStatus(
+        `${t("rag_ingest_done")}: ${data.documents_indexed} docs / ${data.chunks_indexed} chunks (${data.stats.vector_backend})`
+      );
+      refreshMetrics();
+    } catch (err) {
+      setStatus(`${t("rag_ingest_fail")}: ${err.message}`);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -241,7 +395,7 @@
   }
 
   function setBusy(busy) {
-    ["btn-ask", "btn-inspect", "btn-refresh", "btn-recommend", "btn-q1", "btn-q2"].forEach((id) => {
+    ["btn-ask", "btn-inspect", "btn-refresh", "btn-recommend", "btn-focus-ask", "btn-rag-ingest", "btn-q1", "btn-q2"].forEach((id) => {
       const btn = $(id);
       if (btn) btn.disabled = busy;
     });
@@ -280,6 +434,7 @@
 
   /* ── i18n Rendering ──────────────────────────────────────────────────── */
   function applyLang() {
+    el.btnFocusOnly = $("btn-focus-only");
     document.querySelectorAll("[data-i18n]").forEach((node) => {
       node.textContent = t(node.getAttribute("data-i18n"));
     });
@@ -409,11 +564,47 @@
       const alert = state.alertsByTicker[ticker];
       tr.className = [
         state.selectedTicker === ticker ? "selected" : "",
+        state.focusSet.has(ticker) ? "row-focused" : "",
         alertRowClass(alert),
       ]
         .filter(Boolean)
         .join(" ");
     });
+  }
+
+  async function fetchFocusTickers() {
+    try {
+      const data = await apiJson("/api/focus");
+      state.focusSet = new Set((data.tickers || []).map((x) => String(x).toUpperCase()));
+      updateFocusChipLabel();
+      if (state.lastSnapshot) renderTable(state.lastSnapshot);
+    } catch {
+      /* ignore transient focus fetch failures */
+    }
+  }
+
+  function updateFocusChipLabel() {
+    const btn = $("btn-focus-only");
+    if (!btn) return;
+    const n = state.focusSet.size;
+    btn.textContent = n > 0 ? `${t("focus_only")} (${n})` : t("focus_only");
+    btn.classList.toggle("active", state.focusOnly);
+  }
+
+  async function toggleFocus(ticker) {
+    try {
+      const data = await apiJson(`/api/focus/${encodeURIComponent(ticker)}/toggle`, {
+        method: "POST",
+      });
+      state.focusSet = new Set((data.tickers || []).map((x) => String(x).toUpperCase()));
+      updateFocusChipLabel();
+      if (state.lastSnapshot) renderTable(state.lastSnapshot);
+      setStatus(
+        data.focused ? `★ ${ticker} added to focus list` : `☆ ${ticker} removed from focus list`
+      );
+    } catch (err) {
+      setStatus(`Focus update failed: ${err.message}`);
+    }
   }
 
   function renderTable(snapshot) {
@@ -426,16 +617,23 @@
 
     const filter = state.filterText.trim().toUpperCase();
     const rows = Object.entries(snapshot.data)
-      .filter(([ticker]) => !filter || ticker.toUpperCase().includes(filter))
+      .filter(([ticker]) => {
+        if (state.focusOnly && !state.focusSet.has(ticker.toUpperCase())) return false;
+        return !filter || ticker.toUpperCase().includes(filter);
+      })
       .map(([ticker, item]) => ({
         ticker,
+        focused: state.focusSet.has(ticker.toUpperCase()),
         latest: item.latest_price,
         prev: item.previous_close,
         change: item.daily_change_pct,
         ts: formatShortTime(item.timestamp),
         cls: changeClass(item.daily_change_pct),
       }))
-      .sort((a, b) => a.ticker.localeCompare(b.ticker));
+      .sort((a, b) => {
+        if (a.focused !== b.focused) return a.focused ? -1 : 1;
+        return a.ticker.localeCompare(b.ticker);
+      });
 
     el.tableBody.innerHTML = rows
       .map((row) => {
@@ -443,13 +641,17 @@
         const dot = alert ? `<span class="alert-dot ${escapeHtml(alert)}"></span>` : "";
         const rowCls = [
           state.selectedTicker === row.ticker ? "selected" : "",
+          row.focused ? "row-focused" : "",
           alertRowClass(alert),
         ]
           .filter(Boolean)
           .join(" ");
         const safeTicker = escapeHtml(row.ticker);
+        const starCls = row.focused ? "star-btn active" : "star-btn";
+        const starChar = row.focused ? "★" : "☆";
         return `
           <tr data-ticker="${safeTicker}" class="${rowCls}">
+            <td class="col-star"><button type="button" class="${starCls}" data-star="${safeTicker}" title="Toggle focus">${starChar}</button></td>
             <td>${safeTicker}${dot}</td>
             <td class="${row.cls}">${fmtPrice(row.latest)}</td>
             <td class="flat">${fmtPrice(row.prev)}</td>
@@ -575,6 +777,7 @@
             upsertTraceChip("route", `intent:${ev.intent}`, "done");
           } else if (ev.type === "rag_hits") {
             upsertTraceChip(`rag-${ev.id}`, `RAG ${ev.count} hits`, "done");
+            renderRagSources(ev.hits);
           } else if (ev.type === "plan_start") {
             upsertTraceChip("plan", "Planner…", "running");
           } else if (ev.type === "plan") {
@@ -621,6 +824,7 @@
           badge = `intent:${finalPayload.intent || "ask"} · ${finalPayload.latency_ms}ms`;
         }
         setAi(output, "ask_done", "done", badge);
+        if (finalPayload.rag_hits) renderRagSources(finalPayload.rag_hits);
         if (finalPayload.snapshot) renderTable(finalPayload.snapshot);
       } else {
         setAi(streamedText || "(no response)", "ask_done", "done");
@@ -745,11 +949,33 @@
 
   function wireEvents() {
     el.tableBody.addEventListener("click", (event) => {
+      const starBtn = event.target.closest("button[data-star]");
+      if (starBtn) {
+        event.stopPropagation();
+        toggleFocus(starBtn.dataset.star);
+        return;
+      }
       const row = event.target.closest("tr[data-ticker]");
       if (!row) return;
       state.selectedTicker = row.dataset.ticker;
       applyRowHighlights();
       loadInlineChart(state.selectedTicker, state.currentPeriod);
+    });
+
+    $("btn-focus-only").addEventListener("click", () => {
+      state.focusOnly = !state.focusOnly;
+      updateFocusChipLabel();
+      if (state.lastSnapshot) renderTable(state.lastSnapshot);
+    });
+
+    $("btn-focus-ask").addEventListener("click", () => {
+      if (!state.focusSet.size) {
+        setStatus(t("focus_empty_hint"));
+        return;
+      }
+      const tickers = Array.from(state.focusSet).join(", ");
+      el.questionInput.value = t("focus_ask_template", { tickers });
+      askAI();
     });
 
     el.tickerFilter.addEventListener("input", () => {
@@ -780,6 +1006,20 @@
     $("btn-start").addEventListener("click", startMonitor);
     $("btn-stop").addEventListener("click", stopMonitor);
     $("btn-recommend").addEventListener("click", recommendAI);
+    $("btn-rag-ingest").addEventListener("click", ingestRag);
+    el.metricsPill.addEventListener("click", () => {
+      el.obsModal.classList.remove("hidden");
+      loadObservabilityTab(obsActiveTab);
+    });
+    $("obs-close").addEventListener("click", () => {
+      el.obsModal.classList.add("hidden");
+    });
+    el.obsModal.addEventListener("click", (event) => {
+      if (event.target === el.obsModal) el.obsModal.classList.add("hidden");
+    });
+    document.querySelectorAll(".obs-tab").forEach((btn) => {
+      btn.addEventListener("click", () => loadObservabilityTab(btn.dataset.tab));
+    });
     $("btn-q1").addEventListener("click", () => {
       el.questionInput.value = t("q1_text");
       askAI();
@@ -799,6 +1039,7 @@
     el.langBtn.addEventListener("click", () => {
       state.lang = state.lang === "zh" ? "en" : "zh";
       applyLang();
+      updateFocusChipLabel();
     });
   }
 
@@ -812,6 +1053,7 @@
   tickClock();
   setInterval(tickClock, 1000);
   connectWS();
+  fetchFocusTickers();
   fetchAlerts();
   refreshMetrics();
   setInterval(fetchAlerts, 10000);

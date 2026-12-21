@@ -190,3 +190,76 @@ def test_rag_ablation_eval_runs_cleanly():
     assert res["query_count"] == 40
     assert res["modes"]["hybrid_rerank"]["recall_at_5"] >= 0.85
     assert res["modes"]["hybrid_rerank"]["precision_at_1"] >= 0.75
+    assert res["abstention"]["ood_abstention_acc"] >= 0.80
+
+
+def test_vector_store_save_load_and_filtered_search(tmp_path: Path):
+    import numpy as np
+    from fundpilot.rag.vector_store import create_vector_store
+
+    store = create_vector_store(dim=4, prefer_faiss=True)
+    vecs = np.array(
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.7071, 0.7071, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    store.build(vecs)
+    assert store.size == 3
+
+    top = store.search_top_k(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), top_k=2)
+    assert top[0][0] == 0
+
+    filtered = store.search_top_k(
+        np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), top_k=2, eligible_indices=[1, 2]
+    )
+    assert filtered[0][0] == 2
+
+    store.save(tmp_path)
+    store2 = create_vector_store(dim=4, prefer_faiss=True)
+    assert store2.load(tmp_path) is True
+    assert store2.size == 3
+
+
+def test_refresh_invalidates_semantic_cache_and_monitor_persists_db():
+    import asyncio
+
+    from fundpilot.db.repository import FundPilotRepository
+    from fundpilot.monitor.loop import persist_monitor_cycle
+
+    retriever = _make_light_retriever()
+    cache = SemanticCache(embedder=retriever.embedder, similarity_threshold=0.92, ttl_seconds=120)
+    db = DatabaseManager("sqlite+aiosqlite:///:memory:")
+    app = create_app(db_manager=db, retriever=retriever, semantic_cache=cache)
+
+    fake_poll = {"polled_at": "2026-06-01T10:00:00+00:00", "data": {"VUAG": {"latest_price": 95.0, "daily_change_pct": 1.2}}}
+    cache.put("VUAG 今天多少钱？", {"ai_text": "旧缓存", "mode": "fast"}, mode="fast", lang="zh")
+    assert cache.stats()["entries"] == 1
+
+    with (
+        patch("fundpilot.api.server.poll_once", return_value=fake_poll),
+        TestClient(app) as client,
+    ):
+        resp = client.post("/api/refresh")
+        assert resp.status_code == 200
+        assert cache.stats()["entries"] == 0
+
+    # Verify monitor loop DB persistence helper
+    db2 = DatabaseManager("sqlite+aiosqlite:///:memory:")
+    snap_n, alert_n = persist_monitor_cycle(
+        fake_poll,
+        [{"event_type": "daily_move", "severity": "medium", "ticker": "VUAG", "title": "move", "message": "ok"}],
+        db_manager=db2,
+    )
+    assert snap_n == 1
+    assert alert_n == 1
+
+    async def _check():
+        repo = FundPilotRepository(db2)
+        assert len(await repo.list_recent_alerts(limit=10)) == 1
+        await db2.close()
+
+    asyncio.run(_check())
+

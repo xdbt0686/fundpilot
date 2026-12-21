@@ -87,15 +87,15 @@ class CrossEncoderReranker(BaseReranker):
         from sentence_transformers import CrossEncoder
 
         self.device = self._detect_device()
-        automodel_args = {}
+        model_kwargs = {}
         if self.device == "cuda" and self._use_fp16:
-            automodel_args["torch_dtype"] = torch.float16
+            model_kwargs["dtype"] = torch.float16
 
         logger.info("Loading CrossEncoder reranker %s on %s", self.model_name, self.device)
         self._model = CrossEncoder(
             self.model_name,
             device=self.device,
-            automodel_args=automodel_args or None,
+            model_kwargs=model_kwargs or None,
         )
 
     def score(self, query: str, chunks: list[RagChunk]) -> list[float]:
@@ -103,8 +103,14 @@ class CrossEncoderReranker(BaseReranker):
             return []
         self._ensure_loaded()
         assert self._model is not None
+        import torch
+
         pairs = [(query, chunk.text) for chunk in chunks]
-        raw = self._model.predict(pairs, show_progress_bar=False)
+        raw = self._model.predict(
+            pairs,
+            activation_fn=torch.nn.Sigmoid(),
+            show_progress_bar=False,
+        )
         return [float(x) for x in raw]
 
     def unload(self) -> None:

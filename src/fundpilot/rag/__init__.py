@@ -31,15 +31,24 @@ from fundpilot.rag.retriever import (
     reset_retriever,
 )
 from fundpilot.rag.semantic_cache import SemanticCache
+from fundpilot.rag.vector_store import (
+    BaseVectorStore,
+    FaissVectorStore,
+    NumpyVectorStore,
+    create_vector_store,
+)
 
 __all__ = [
     "BM25Index",
     "BaseEmbedder",
     "BaseReranker",
+    "BaseVectorStore",
     "CrossEncoderReranker",
+    "FaissVectorStore",
     "HashingDenseEmbedder",
     "HybridRetriever",
     "LexicalOverlapReranker",
+    "NumpyVectorStore",
     "RagChunk",
     "RetrievalMode",
     "RetrievalResult",
@@ -51,6 +60,7 @@ __all__ = [
     "chunk_document",
     "create_embedder",
     "create_reranker",
+    "create_vector_store",
     "fetch_ticker_news",
     "fetch_watchlist_news",
     "get_retriever",

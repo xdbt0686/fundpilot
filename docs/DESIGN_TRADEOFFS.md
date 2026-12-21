@@ -39,3 +39,8 @@
   2. Built a financial bilingual tokenizer (`bm25.py`) that preserves exact tickers/metrics (`BP.L`, `BTC-USD`, `0.07%`) while generating Chinese unigrams+bigrams so BM25 complements dense embeddings via Reciprocal Rank Fusion (RRF).
   3. Added `SemanticCache` sharing the same embedder (scoped by `mode:lang` with TTL) to eliminate redundant LLM calls on repeated/paraphrased queries.
   4. Extended Critic's deterministic rule layer with `check_citations()` to catch fabricated `[n]` citation numbers before returning answers to the user.
+
+### 3.1 Real GPU Evaluation Postmortem: Double-Sigmoid Bug Breaking OOD Abstention
+- **Failure**: On the first live RTX 4060 GPU evaluation (`sentence-transformers 6.3` + `BAAI/bge-reranker-base`), in-domain retrieval reached **95.0% Precision@1 / 97.5% Recall@5**, yet **OOD abstention accuracy dropped to 0.0%**.
+- **Root Cause**: `CrossEncoder.predict()` already applies `Sigmoid` internally to produce `[0, 1]` probabilities; applying a second `_sigmoid()` inside `HybridRetriever` mapped near-zero irrelevant scores (`0.001`) up to `~0.50`, exceeding the `0.25` abstention threshold on every single out-of-domain query.
+- **Fix**: Explicitly pass `activation_fn=torch.nn.Sigmoid()` inside `CrossEncoderReranker.score()` and remove the redundant second sigmoid in `HybridRetriever`, proving why live GPU evaluation catches bugs that mocked unit tests cannot.

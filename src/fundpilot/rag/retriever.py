@@ -1,4 +1,4 @@
-"""Two-stage Hybrid RAG retriever: BM25 + Dense Embedding + RRF + Recency Decay + Reranker."""
+"""Two-stage Hybrid RAG retriever backed by BM25 + FAISS/NumPy Dense + RRF + Reranker."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from fundpilot.rag.chunker import RagChunk, SourceDocument, chunk_document
 from fundpilot.rag.embedder import BaseEmbedder, create_embedder
 from fundpilot.rag.ingest import build_etf_profile_documents, load_local_markdown_documents
 from fundpilot.rag.reranker import BaseReranker, create_reranker
+from fundpilot.rag.vector_store import BaseVectorStore, create_vector_store
 
 logger = logging.getLogger(__name__)
 
@@ -64,11 +65,13 @@ class RetrievalResult:
     dense_ms: float
     rerank_ms: float
     total_ms: float
+    low_confidence: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "query": self.query,
             "mode": self.mode,
+            "low_confidence": self.low_confidence,
             "hits": [h.to_dict() for h in self.hits],
             "timings_ms": {
                 "bm25": round(self.bm25_ms, 2),
@@ -87,27 +90,27 @@ def _recency_multiplier(published_at: str | None, half_life_days: float) -> floa
     if dt is None:
         return 1.0
     age_days = max(0.0, (utc_now() - dt).total_seconds() / 86400.0)
-    # Decay smoothly between 0.70 (very old) and 1.00 (brand new) so older relevant docs stay retrievable
     decay = math.exp(-math.log(2.0) * age_days / half_life_days)
     return 0.70 + 0.30 * decay
 
 
 class HybridRetriever:
-    """Thread-safe two-stage hybrid retrieval engine with optional persistence."""
+    """Thread-safe two-stage hybrid retrieval engine backed by BM25 + FAISS/NumPy + Reranker."""
 
     def __init__(
         self,
         embedder: BaseEmbedder | None = None,
         reranker: BaseReranker | None = None,
+        vector_store: BaseVectorStore | None = None,
         *,
         rrf_k: int = 60,
     ) -> None:
         self.embedder = embedder or create_embedder()
         self.reranker = reranker or create_reranker()
+        self.vector_store = vector_store or create_vector_store(dim=self.embedder.dim)
         self.rrf_k = rrf_k
         self._lock = threading.RLock()
         self._chunks: list[RagChunk] = []
-        self._embeddings: np.ndarray = np.zeros((0, self.embedder.dim), dtype=np.float32)
         self._bm25 = BM25Index()
 
     @property
@@ -125,9 +128,10 @@ class HybridRetriever:
             return {
                 "doc_count": len({c.doc_id for c in self._chunks}),
                 "chunk_count": len(self._chunks),
+                "vector_backend": self.vector_store.backend_name,
                 "embedder": self.embedder.name,
                 "embedder_device": self.embedder.device,
-                "embedding_dim": int(self._embeddings.shape[1]) if self._embeddings.ndim == 2 and self._embeddings.size else self.embedder.dim,
+                "embedding_dim": self.vector_store.dim,
                 "reranker": self.reranker.name,
                 "reranker_device": self.reranker.device,
             }
@@ -139,7 +143,7 @@ class HybridRetriever:
         max_chars: int = 450,
         overlap: int = 60,
     ) -> int:
-        """Chunk documents and rebuild both BM25 and dense vector indices atomically."""
+        """Chunk documents and rebuild both BM25 and FAISS/NumPy dense vector indices."""
         chunks: list[RagChunk] = []
         seen_chunk_ids: set[str] = set()
         for doc in documents:
@@ -151,17 +155,22 @@ class HybridRetriever:
         texts = [c.text for c in chunks]
         bm25 = BM25Index()
         bm25.fit(texts)
-        embeddings = self.embedder.encode(texts) if texts else np.zeros((0, self.embedder.dim), dtype=np.float32)
+        embeddings = (
+            self.embedder.encode(texts)
+            if texts
+            else np.zeros((0, self.embedder.dim), dtype=np.float32)
+        )
 
         with self._lock:
             self._chunks = chunks
             self._bm25 = bm25
-            self._embeddings = embeddings
+            self.vector_store.build(embeddings)
 
         logger.info(
-            "Indexed %d documents -> %d chunks (embedder=%s on %s)",
+            "Indexed %d documents -> %d chunks (vector=%s, embedder=%s on %s)",
             len(documents),
             len(chunks),
+            self.vector_store.backend_name,
             self.embedder.name,
             self.embedder.device,
         )
@@ -172,17 +181,17 @@ class HybridRetriever:
             index_dir.mkdir(parents=True, exist_ok=True)
             meta = {
                 "embedder": self.embedder.name,
+                "vector_backend": self.vector_store.backend_name,
                 "chunks": [c.to_dict() for c in self._chunks],
             }
             (index_dir / "chunks.json").write_text(
                 json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
             )
-            np.savez_compressed(index_dir / "embeddings.npz", embeddings=self._embeddings)
+            self.vector_store.save(index_dir)
 
     def load(self, index_dir: Path = RAG_INDEX_DIR) -> bool:
         chunks_file = index_dir / "chunks.json"
-        emb_file = index_dir / "embeddings.npz"
-        if not (chunks_file.exists() and emb_file.exists()):
+        if not chunks_file.exists():
             return False
         try:
             meta = json.loads(chunks_file.read_text(encoding="utf-8"))
@@ -193,15 +202,15 @@ class HybridRetriever:
                     self.embedder.name,
                 )
                 return False
+            if not self.vector_store.load(index_dir):
+                return False
             chunks = [RagChunk.from_dict(c) for c in meta.get("chunks", [])]
-            arr = np.load(emb_file)["embeddings"].astype(np.float32)
-            if len(chunks) != arr.shape[0]:
+            if len(chunks) != self.vector_store.size:
                 return False
             bm25 = BM25Index()
             bm25.fit([c.text for c in chunks])
             with self._lock:
                 self._chunks = chunks
-                self._embeddings = arr
                 self._bm25 = bm25
             return True
         except Exception as exc:
@@ -218,18 +227,19 @@ class HybridRetriever:
         candidate_k: int = 20,
         recency_half_life_days: float = 30.0,
         min_score: float = 0.0,
+        abstention_threshold: float | None = None,
     ) -> RetrievalResult:
-        """Retrieve ranked chunks with optional metadata filtering, RRF, and reranking."""
+        """Retrieve ranked chunks with optional metadata filtering, RRF, reranking, and abstention check."""
         t_start = time.perf_counter()
         bm25_ms = dense_ms = rerank_ms = 0.0
 
         with self._lock:
             chunks = list(self._chunks)
-            embeddings = self._embeddings
             bm25 = self._bm25
+            vs_size = self.vector_store.size
 
         if not chunks or not query.strip():
-            return RetrievalResult(query, mode, [], 0.0, 0.0, 0.0, 0.0)
+            return RetrievalResult(query, mode, [], 0.0, 0.0, 0.0, 0.0, low_confidence=True)
 
         norm_ticker = ticker.upper().strip() if ticker else None
         eligible = [
@@ -237,7 +247,14 @@ class HybridRetriever:
         ]
         if not eligible:
             return RetrievalResult(
-                query, mode, [], 0.0, 0.0, 0.0, (time.perf_counter() - t_start) * 1000.0
+                query,
+                mode,
+                [],
+                0.0,
+                0.0,
+                0.0,
+                (time.perf_counter() - t_start) * 1000.0,
+                low_confidence=True,
             )
 
         # ── Stage 1a: BM25 sparse scoring ─────────────────────────────────────
@@ -247,13 +264,12 @@ class HybridRetriever:
             bm25_scores = bm25.score_all(query)
             bm25_ms = (time.perf_counter() - t0) * 1000.0
 
-        # ── Stage 1b: Dense vector cosine similarity ──────────────────────────
+        # ── Stage 1b: Dense vector retrieval via FAISS / NumPy ────────────────
         dense_scores: list[float] = [0.0] * len(chunks)
-        if mode in ("dense", "hybrid", "hybrid_rerank") and embeddings.shape[0] == len(chunks):
+        if mode in ("dense", "hybrid", "hybrid_rerank") and vs_size == len(chunks):
             t0 = time.perf_counter()
             q_vec = self.embedder.encode([query])[0]
-            sims = embeddings @ q_vec
-            dense_scores = [float(x) for x in sims.tolist()]
+            dense_scores = self.vector_store.score_all(q_vec)
             dense_ms = (time.perf_counter() - t0) * 1000.0
 
         # ── Stage 1c: Mode ranking / Reciprocal Rank Fusion ───────────────────
@@ -287,6 +303,7 @@ class HybridRetriever:
         # ── Stage 2: Cross-Encoder / Lexical Reranking ────────────────────────
         rerank_map: dict[int, float] = {}
         final_scores: dict[int, float] = dict(stage1_scores)
+        is_neural_reranker = self.reranker.name != "lexical-overlap-reranker"
 
         if mode == "hybrid_rerank" and candidates:
             t0 = time.perf_counter()
@@ -294,13 +311,17 @@ class HybridRetriever:
             r_scores = self.reranker.score(query, cand_chunks)
             rerank_ms = (time.perf_counter() - t0) * 1000.0
 
-            # Normalize stage-1 RRF scores to [0, 1] and combine with reranker + recency
             max_rrf = max((rrf_scores[i] for i in candidates), default=1.0) or 1.0
-            for idx, r_val in zip(candidates, r_scores, strict=True):
-                rerank_map[idx] = float(r_val)
+            for idx, raw_r in zip(candidates, r_scores, strict=True):
+                # CrossEncoderReranker already emits sigmoid-calibrated probabilities in [0, 1]
+                calibrated = float(raw_r)
+                rerank_map[idx] = calibrated
                 mult = _recency_multiplier(chunks[idx].published_at, recency_half_life_days)
-                norm_rrf = rrf_scores[idx] / max_rrf
-                final_scores[idx] = (0.75 * float(r_val) + 0.25 * norm_rrf) * mult
+                if is_neural_reranker:
+                    final_scores[idx] = (0.90 * calibrated + 0.10 * (rrf_scores[idx] / max_rrf)) * mult
+                else:
+                    evidence_strength = min(1.0, max(bm25_scores[idx] / 6.0, max(0.0, dense_scores[idx])))
+                    final_scores[idx] = (0.75 * calibrated + 0.25 * evidence_strength) * mult
 
         ranked_final = sorted(candidates, key=lambda i: final_scores[i], reverse=True)
         hits: list[SearchHit] = []
@@ -321,6 +342,16 @@ class HybridRetriever:
             if len(hits) >= top_k:
                 break
 
+        # Evaluate abstention threshold on the top hit's calibrated relevance
+        if abstention_threshold is not None:
+            if not hits:
+                low_conf = True
+            else:
+                top_signal = hits[0].rerank_score if hits[0].rerank_score is not None else hits[0].score
+                low_conf = top_signal < abstention_threshold
+        else:
+            low_conf = len(hits) == 0
+
         total_ms = (time.perf_counter() - t_start) * 1000.0
         return RetrievalResult(
             query=query,
@@ -330,6 +361,7 @@ class HybridRetriever:
             dense_ms=dense_ms,
             rerank_ms=rerank_ms,
             total_ms=total_ms,
+            low_confidence=low_conf,
         )
 
 

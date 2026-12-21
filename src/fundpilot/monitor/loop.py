@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 import time
@@ -19,12 +20,38 @@ from fundpilot.config import (
     setup_logging,
     utc_now_iso,
 )
+from fundpilot.db.repository import FundPilotRepository
+from fundpilot.db.session import DatabaseManager, get_db_manager
 from fundpilot.monitor.notifier import build_notification_text, notify_user
 from fundpilot.monitor.poller import poll_once
 from fundpilot.rules.trigger_rules import evaluate_triggers
 
 logger = logging.getLogger(__name__)
 SEP = "─" * 60
+
+
+def persist_monitor_cycle(
+    current_poll: dict[str, Any],
+    events: list[dict[str, Any]],
+    db_manager: DatabaseManager | None = None,
+) -> tuple[int, int]:
+    """Persist polled market snapshots and triggered alerts to SQLAlchemy DB synchronously."""
+
+    async def _write() -> tuple[int, int]:
+        db = db_manager or get_db_manager()
+        await db.init_db()
+        repo = FundPilotRepository(db)
+        snap_n = await repo.save_poll_snapshot(current_poll)
+        alert_n = await repo.save_alert_events(events)
+        if db_manager is None:
+            await db.close()
+        return snap_n, alert_n
+
+    try:
+        return asyncio.run(_write())
+    except Exception as exc:
+        logger.warning("Failed to persist monitor cycle to DB: %s", exc)
+        return 0, 0
 
 
 def can_call_ai(state: dict[str, Any], current_ts: str, cooldown_minutes: int) -> bool:
@@ -115,6 +142,7 @@ def run_monitor_once(lang: str = "zh") -> dict[str, Any]:
 
     save_json(MONITOR_STATE_FILE, state)
     save_json(LAST_SNAPSHOT_FILE, current_poll)
+    persist_monitor_cycle(current_poll, trigger_result.get("events", []))
 
     return {
         "snapshot": current_poll,
@@ -194,6 +222,7 @@ def run_monitor_loop(
                 logger.info("AI skipped this cycle.")
 
             save_json(LAST_SNAPSHOT_FILE, current_poll)
+            persist_monitor_cycle(current_poll, trigger_result.get("events", []))
 
         except KeyboardInterrupt:
             logger.info("Monitor loop stopped by user.")
