@@ -1,6 +1,6 @@
 # FundPilot 架构蓝图、演进路线与工程禁令（Single Source of Truth）
 
-> 本文档用于统一 **FundPilot** 的整体框架、后续里程碑（M2–M4）落地规范及硬性禁止事宜。
+> 本文档用于统一 **FundPilot** 的整体框架、演进路线（v2.0 M1–M4 已完成，v3.0 M5 工业级自主 Agent 重构规划）及硬性禁止事宜。
 > 后续任何功能开发、重构、算法实验或新会话协作，均须先阅读并严格遵循本文档。
 
 ---
@@ -73,18 +73,19 @@ flowchart TB
 
 ---
 
-## 3. 已完成基线（截至 M1）
+## 3. 已完成基线（v2.0：M1 – M4 + 实盘风控升级）
 
-- **v2.0 架构重构（commit `a103c84`）**：`src/` 规范化包结构、`pyproject.toml`、移除被追踪的 9,700+ 旧 `.venv/` 文件、修复 K 线符号解析/时区混用/字段别名/基线评估 Bug、拆分模块化前端 `index.html + styles.css + app.js`。
-- **M1 开发底座（commit `b2c691c`）**：
-  - Async SQLAlchemy 2.0 + `aiosqlite`（支持 `FUNDPILOT_DATABASE_URL` 切换 PostgreSQL），落地 4 张核心表与 `/api/runs`、`/api/metrics`、`/api/alerts/history`、`/api/snapshots/history/{ticker}`；
-  - Kahn 算法 `topological_layers()` 实现 DAG 同层子任务真正并发；
-  - Ollama `stream_llm()` + `POST /api/ask/stream` SSE 实时吐字 + 前端实时轨迹芯片与可观测性徽章；
-  - 当前质量水位：**59 passed (`pytest`)**、**0 lint errors (`ruff`)**。
+- **v2.0 架构重构（`a103c84`）**：`src/` 规范化包结构、`pyproject.toml`、移除被追踪的 9,700+ 旧 `.venv/` 文件、修复 K 线符号解析/时区混用/字段别名/基线评估 Bug、拆分模块化前端 `index.html + styles.css + app.js`。
+- **M1 开发底座（`b2c691c`）**：Async SQLAlchemy 2.0（SQLite/PostgreSQL）、Kahn 算法 `topological_layers()` 并行 DAG、Ollama SSE 流式吐字与前端实时轨迹芯片。
+- **M2 金融多源 Hybrid RAG（`b716cfb`, `408cdcb`）**：中英金融 BM25 + CUDA FP16 BGE Dense + FAISS `IndexFlatIP` + RRF 时间衰减 + Cross-Encoder 精排 + `SemanticCache` + Critic 引用核查；RTX 4060 实测 `hybrid_rerank` 达到 **100.0% P@1 / 100.0% Recall@5 / 1.0000 MRR@5 / 100.0% OOD 拒答**；新增 PDF 导入与重点关注标的（Focus Tickers）。
+- **M3 CUDA 量化与路由演进（`9ad6340`）**：相关性热力图、RSI/MACD/Sharpe/MDD、CUDA Cholesky GBM 蒙特卡洛（100k 路径 **65.7x FP16 加速**）、`torch.profiler` 剖析，以及 v1→v2→v3 语义意图路由器（**95.2% 准确率 / 70% OOD 拒识**）。
+- **M4 工程交付与评测闭环（`ce680a2`）**：Redis/Memory 双实现 `EventBus`、退避轮询、Critic 对抗评测（100% 拦截方向矛盾与伪造引用）、多阶段 `Dockerfile`、`docker-compose.yml` 与 GitHub Actions CI。
+- **实盘与机构级风控扩展（`bbd96a8`, `e571d26`, `eadde0f`）**：新增 `XNAQ`、严格只读 Trading 212 持仓同步与热重载配置栏、升级至 **CUDA Multivariate Student-t + GARCH(1,1) 动态波动率模拟**（100k 路径 2D 状态递推仅占 `216.7 MB` 显存，**16.4x 加速**）、**Euler 波动率/尾部 CVaR 风险归因**与 **4 组金融危机压力测试**。
+- **当前质量水位**：**88 passed (`pytest`)**、**0 lint errors (`ruff`)**。
 
 ---
 
-## 4. 后续分阶段开发路线图（M2 – M4）
+## 4. v2.0 阶段归档（M2 – M4 已全部完成）
 
 ### 阶段 M2：金融多源 Hybrid RAG 与引用校验（算法进阶 I）
 
@@ -150,18 +151,98 @@ flowchart TB
 
 ---
 
-## 5. 简历价值映射表（目标成果追踪）
+## 5. v3.0 颠覆式演进路线图（M5：工业级自主 Agent Runtime）
 
-| 阶段 | 核心产出模块 | 展示技术栈 | 简历可量化指标（必须由 `evals/` 实测产出） |
-|---|---|---|---|
-| **M1** *(已完成)* | 异步 DB + DAG 并行 + SSE 流式 Agent | FastAPI SSE, SQLAlchemy 2.0 Async, Kahn DAG 并行, 可观测性指标 | 多工具 DAG 并行延迟下降比例、P50/P95 延迟、Critic 通过率 |
-| **M2** | 金融多源 Hybrid RAG + Rerank | BM25, FAISS/BGE CUDA FP16 Embedding, RRF, Cross-Encoder, Citation Critic | Recall@5 / MRR@5 提升幅度、RAG 检索延迟、引用合规率 |
-| **M3** | CUDA 蒙特卡洛风控 + 路由 v3/ONNX | PyTorch CUDA, Cholesky GBM, VaR/CVaR, AMP, ONNX Runtime | 100k 路径 GPU 相对 CPU 加速比（如 `Nx`）、路由准确率与 P99 延迟 |
-| **M4** | 自动化 Eval + Redis + Docker + CI | Redis Pub/Sub, PostgreSQL, Docker Compose, GitHub Actions, Eval Pipeline | 三层 Agent 相对单轮幻觉率降幅、测试覆盖率、一键容器化部署 |
+> **架构诊断**：v2.0 的 `Planner → 静态 DAG Executor → Critic` 严格来说属于高质量的 **Plan-and-Execute Workflow**（一次性静态规划、无 Observation 驱动的动态再规划、Critic 打回仅重写文案不补调工具、无多轮/长期记忆、无状态机持久化与人工审批挂起）。
+> **v3.0 核心目标**：在不引入重型黑盒框架的前提下，自研工业级 **StateGraph + Tool Calling + Checkpointer + HITL + Memory** 自主 Agent 运行时，使系统真正具备「观察 → 反思 → 动态再规划 → 受控行动 → 断点审批恢复」闭环，并通过端到端轨迹评测量化对比 v2 vs v3。
+
+```mermaid
+flowchart TB
+    Input["User Query / Market Trigger Event"] --> MemLoad["Load Short-Term Thread & Long-Term Profile Memory"]
+    MemLoad --> Reason["Reasoning / Replan Node (Native Tool Calling)"]
+    Reason -->|"Read Tools (1..N)"| Exec["Parallel Typed Tool Sandbox (Pydantic Schema + Timeout)"]
+    Reason -->|"Mutating Action"| HITL["HITL Approval Gate (Persist Checkpoint & Interrupt)"]
+    HITL -->|"User Approve / Edit / Reject"| Exec
+    Exec -->|"Structured Observation / Error"| Reason
+    Reason -->|"Draft Answer"| Critic["Evidence & Grounding Critic Gate"]
+    Critic -->|"Missing Evidence / Contradiction -> Inject Defect into State"| Reason
+    Critic -->|"Passed"| Final["Stream Answer + Persist Checkpoint & Update Memory"]
+```
+
+### M5 分步实施计划（逐项推进，每步独立验收与提交）
+
+#### M5.1 — 统一 LLM Provider 抽象与声明式 Typed Tool Registry
+- **目标**：摆脱对本地 Ollama 私有接口和 `if tool == ...` 硬编码的绑定，建立工业级工具契约层。
+- **核心交付**：
+  1. `src/fundpilot/llm/provider.py`：抽象 `BaseLLMProvider`（统一支持 **Ollama** 与 **OpenAI-compatible / DeepSeek / vLLM**），原生支持 `tools`（Function Calling）、`tool_choice`、流式输出与 **Token 用量统计**（`prompt_tokens` / `completion_tokens`），并对不支持原生 tool-calling 的小模型提供严格 JSON Schema 降级适配；
+  2. `src/fundpilot/agent/tools/registry.py`：基于 Pydantic `BaseModel` 的强类型 `ToolSpec` 与 `ToolRegistry`，自动导出标准 OpenAI JSON Schema、执行入参校验、超时保护、异常结构化回传（供 Agent 自主纠错），并标注工具权限等级：`READ_ONLY` vs `REQUIRES_APPROVAL`；
+  3. 将现有 11 个分析/RAG/风控工具全部迁移注册至 `ToolRegistry`，并补充 Prompt Injection 基础护栏（隔离外部 RAG 文本中的指令注入）。
+- **验收标准**：所有工具具备严格 Pydantic Schema 与单测；Provider 切换与 Token 核算全覆盖；0 回归。
+
+#### M5.2 — 动态 StateGraph Agent Runtime（ReAct / Plan-Replan + 证据回流 Critic）
+- **目标**：把静态一次性 DAG 彻底升级为「观察驱动的动态自主循环」。
+- **核心交付**：
+  1. `src/fundpilot/agent/state.py` & `runtime.py`：实现自研轻量 `StateGraph` 执行引擎，核心循环为 `Reasoning → Parallel Tool Execution → Observation → Replan/Converge`；
+  2. **自主纠错与多跳探索**：
+     - 当工具参数报错或返回数据不足时，将结构化错误回传给推理节点由 Agent 自主修正重试；
+     - 当 `news_rag` 命中 `low_confidence=True` 时，Agent 可自主改写检索词重检或切换其他工具；
+     - 内置硬步数上限（`max_steps=8`）、Token 预算上限与重复调用循环检测（防死循环）；
+  3. **Critic 升级为回流门禁**：当规则层/LLM 层 Critic 检测到证据缺失、方向矛盾或引用越界时，将结构化缺陷写回 `AgentState`，交由 Reasoning 节点自主决定**补调哪个工具**，而非原地重写文案；
+  4. 保留 v2 `Orchestrator` 作为基准对照（供 `evals/` 做 v2 vs v3 AB 评测）。
+- **验收标准**：离线测试验证“工具报错自愈”“低置信度 RAG 改写重检”“Critic 触发补调工具”“防死循环熔断”。
+
+#### M5.3 — 持久化 Checkpointer、Human-in-the-Loop (HITL) 审批流与金融行动工具
+- **目标**：让 Agent 具备可中断恢复的状态机，以及安全可控的“分析 → 提案 → 审批 → 落地”行动闭环。
+- **核心交付**：
+  1. **状态机持久化（`db/models.py` 扩展）**：新增 `agent_threads`、`agent_checkpoints`、`agent_spans` 三张表，每一步步进自动落盘状态快照与 Span 树（Thought / Tool / Observation / Critic / Token / Latency）；
+  2. **HITL 中断与恢复协议**：
+     - 新增两个高价值量化/行动工具：`backtest_portfolio`（历史 1~5 年真实回测 + 基准对比 + 滚动指标）与 `plan_rebalance`（结合 Trading 212 实时持仓与风险平价/目标权重，计算本月新增资金买单方案）；
+     - 新增受控写工具（`update_focus_tickers`、`update_alert_threshold`、`save_rebalance_plan`），权限均标记为 `REQUIRES_APPROVAL`；
+     - 当 Agent 决定调用写工具时，状态机自动置为 `waiting_approval` 并挂起；新增 `POST /api/agent/threads/{thread_id}/resume` 接口，接收用户 `approve` / `edit_args` / `reject` 指令后从数据库 Checkpoint 恢复执行；
+  3. 交易安全红线不变：Trading 212 仍保持严格只读，任何再平衡方案仅生成可执行计划清单，严禁自动下单。
+- **验收标准**：测试覆盖“挂起 → 重启服务/新请求 → 读取 Checkpoint → 批准或拒绝 → 恢复完成”全生命周期。
+
+#### M5.4 — 双层记忆系统（多轮会话记忆 + 长期用户画像记忆）
+- **目标**：终结“单轮失忆”，让 Agent 能连续追问并记住用户投资约束。
+- **核心交付**：
+  1. **短期工作记忆（Thread Session Memory）**：支持多会话管理（`/api/agent/threads` 列表/新建/切换/删除），上下文超长时自动触发滚动摘要压缩（Sliding Window + Summary）；
+  2. **长期情景/画像记忆（`agent_memories` 表 + 向量检索）**：自动从会话中提取并结构化持久化用户约束（如账户类型 ISA/GIA、风险承受度、目标配置偏好、历史关键决策），在每次任务启动前检索注入；提供透明的记忆管理 API 供用户查看、编辑或遗忘。
+- **验收标准**：支持跨轮指代追问（如“把刚才查出的最大风险资产换掉再测一次”）与跨会话偏好记忆召回单测。
+
+#### M5.5 — 事件驱动自主监控 Agent + 前端推理瀑布图与审批 UI
+- **目标**：把主动式监控与前端交互全部升级为真正的 Agent 体验。
+- **核心交付**：
+  1. **主动监控升级**：后台监控触发异动事件（跌幅超阈值/成交量异常/重大风险告警）时，异步派发自主 `AgentRuntime` 任务进行多步调查（行情 → RAG 新闻 → CUDA 持仓风险冲击 → 带引用研报），并写入告警历史与 EventBus；
+  2. **前端 Agent 工作台**：
+     - 侧边/顶部支持多会话 `Thread` 切换与历史恢复；
+     - 将单行 Trace Chip 升级为 **Step-by-Step 推理轨迹瀑布图**（展开查看 Thought、Tool 入参/返回、Critic 诊断、每步耗时与 Token）；
+     - 新增 **HITL 人工审批卡片**（展示待执行动作与参数，一键批准/拒绝并实时续流）；
+     - 新增记忆管理抽屉（查看/删除 Agent 记住的用户画像）及基础 API 写接口安全保护（可选本地访问令牌 + 速率限制）。
+- **验收标准**：前后端完整联调通过，SSE 断线/审批恢复/轨迹回放可用。
+
+#### M5.6 — 端到端 Agent Trajectory 评测与 v2 vs v3 实测对比
+- **目标**：用严格可复现的数据证明“动态 Agent 确实优于静态工作流”。
+- **核心交付**：
+  1. `evals/agent_trajectory_eval.py`：构建 ≥ 25 条多跳复杂金融任务评测集（覆盖工具报错自愈、低置信度 RAG 二次检索、多资产风控归因+再平衡提案、越界拒答、Prompt Injection 防御）；
+  2. 量化评测指标：**Task Completion Rate**、**Tool Selection F1**、**Argument Schema Accuracy**、**Self-Correction Recovery Rate**、**Hallucination / Citation Error Rate**、**Avg Steps & Token Cost**；
+  3. 产出 **v2 Static DAG vs v3 Autonomous StateGraph Agent** 真实对照表写入 `docs/BENCHMARKS.md`，并在 `docs/DESIGN_TRADEOFFS.md` 复盘架构取舍与失败案例；
+  4. 可选加分项：针对 GARCH-t 的 252 步时间递推探索 `torch.compile` / Triton Fused Kernel 进一步压低 GPU Launch 开销。
 
 ---
 
-## 6. 核心设计原则与禁止事宜（Hard Guardrails）
+## 6. 简历价值映射表（成果追踪）
+
+| 阶段 | 状态 | 核心产出模块 | 展示技术栈 | 简历可量化指标（由 `evals/` 实测产出） |
+|---|---|---|---|---|
+| **M1** | ✅ 已完成 | 异步 DB + DAG 并行 + SSE 流式 | FastAPI SSE, SQLAlchemy 2.0 Async, Kahn DAG | 4 任务 DAG 并行 **3.99x** 加速、P50/P95 延迟监控 |
+| **M2** | ✅ 已完成 | 金融多源 Hybrid RAG + Rerank | BM25, FAISS, BGE CUDA FP16, RRF, Cross-Encoder | **100% P@1 / Recall@5**、**100% OOD 拒答**、FAISS **2.61x** |
+| **M3** | ✅ 已完成 | CUDA 机构级风控（GARCH-t + 归因）+ 路由 v3 | PyTorch CUDA, Student-t GARCH(1,1), Euler 归因, AMP | GBM **65.7x** / GARCH-t **16.4x** 加速、显存降 **7.8x**、路由 **95.2%** |
+| **M4** | ✅ 已完成 | 评测闭环 + Redis + Docker + CI + T212 | Redis Pub/Sub, Docker Compose, GitHub Actions, T212 | Critic **100%** 方向/引用幻觉拦截、88 tests / 0 lint |
+| **M5** | 🚧 规划中 | **v3.0 自主 StateGraph Agent Runtime** | Native Tool Calling, Checkpointer, HITL, Memory, Trajectory Eval | v3 相对 v2 多跳任务完成率、自主纠错恢复率、Token/Step 效率对比 |
+
+---
+
+## 7. 核心设计原则与禁止事宜（Hard Guardrails）
 
 后续开发必须严格遵守以下红线，**任何违反项均视为不合格实现，不得合入主分支**：
 
@@ -178,21 +259,23 @@ flowchart TB
 8. **禁止忽视 8 GB 显存预算（RTX 4060 防 OOM）**：本地 Embedding / Reranker / 路由模型须支持 FP16、懒加载与按需显存回收（`torch.cuda.empty_cache()`），避免与本地 Ollama 大模型争抢显存导致 OOM 崩溃。
 9. **禁止“无依据 RAG”与无来源引用**：金融新闻/文档 chunk 必须携带 `source` 与 `published_at` 元数据；禁止将未做长度控制和去重的原始网页全文直接塞进 Prompt。
 10. **禁止编造任何评测数字**：README 与简历中出现的所有准确率、Recall@K、加速比、延迟、幻觉率数据，必须由 `evals/` 脚本实际运行产出并记录运行环境与日期。
-11. **禁止引入重型黑盒 Agent 框架替代自研编排**：保留自研轻量化 `Planner → DAG Executor → Critic` 架构（便于面试深度剖析状态机、并发调度与容错），禁止无故引入多层黑盒封装（如重型 LangChain Chain 嵌套）。
+11. **禁止引入重型黑盒 Agent 框架替代自研编排**：保留并演进自研轻量化 Agent Runtime（v2 DAG → v3 自研 StateGraph + Checkpointer + HITL + Typed Tool Registry），便于面试深度剖析状态机、并发调度、中断恢复与容错机制，禁止无故引入多层黑盒封装（如重型 LangChain Chain 嵌套）。
+12. **禁止无约束自主写操作与无限循环**：v3.0 自主 Agent 必须强制施加 `max_steps`、Token 预算、重复调用死循环检测，且一切状态修改类工具必须经由 `REQUIRES_APPROVAL` HITL 人工审批门禁；券商接口（Trading 212）永久保持严格只读。
 
-### 6.3 工程质量与安全禁令
-12. **禁止提交环境产物与运行数据**：严禁将 `.venv/`、`__pycache__/`、`data/*.db`、`data/intent_model/`、大模型权重文件或个人硬编码路径（如 `D:\...`）提交到 Git。
-13. **禁止脆弱测试**：`tests/` 中的单元测试与集成测试必须通过 Mock/内存库隔离公网（Yahoo Finance）与本地 Ollama 服务，保证离线环境也能秒级全绿。
-14. **禁止跳过质量门禁提交**：每次阶段提交前必须确保：
+### 6.3 工程质量、安全与仓库规范禁令
+13. **禁止提交环境产物与运行数据**：严禁将 `.venv/`、`__pycache__/`、`data/*.db`、`data/intent_model/`、大模型权重文件、`.env` 密钥或个人硬编码路径（如 `D:\...`）提交到 Git。
+14. **禁止脆弱测试**：`tests/` 中的单元测试与集成测试必须通过 Mock/内存库隔离公网（Yahoo Finance / Trading 212）与本地 Ollama 服务，保证离线环境也能秒级全绿。
+15. **禁止跳过质量门禁提交**：每次阶段提交前必须确保：
     - `ruff check` **0 errors**；
     - `pytest` **全部通过**；
     - 不破坏既有 CLI、Web API 及前端交互的向后兼容性。
+16. **禁止在 Commit / PR / 文档中混入任何第三方助手署名或 Co-authored-by 尾巴**：所有 Git 提交与 PR 仅保留仓库作者本人身份。
 
 ---
 
-## 7. 新阶段开工与验收 Checklist（Definition of Done）
+## 8. 新阶段开工与验收 Checklist（Definition of Done）
 
-每次启动一个新阶段（M2 / M3 / M4）时按以下流程执行：
+每次启动一个新阶段（M5.1 – M5.6）时按以下流程执行：
 1. 读取本 `ROADMAP.md` 确认目标模块边界与禁令；
 2. 先设计数据模型/接口契约，再实现核心逻辑（带完整类型注解与 CPU/GPU 降级）；
 3. 补齐离线单元测试与集成测试（隔离外网与 Ollama）；
