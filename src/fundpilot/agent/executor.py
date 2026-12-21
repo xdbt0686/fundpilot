@@ -170,6 +170,15 @@ def _run_tool(
             summary["chart_error"] = str(exc)
         return summary
 
+    if tool == "news_rag":
+        from fundpilot.rag.retriever import get_retriever
+
+        query = str(task.args.get("query") or task.task).strip()
+        ticker = str(task.args.get("ticker") or "").upper().strip() or None
+        top_k = int(task.args.get("top_k", 5))
+        retrieval = get_retriever().search(query, top_k=top_k, ticker=ticker)
+        return retrieval.to_dict()
+
     return None
 
 
@@ -199,6 +208,26 @@ class Executor:
             tool_output = _run_tool(task, current_poll, watchlist, lang=lang)
         except Exception as exc:
             tool_output = {"error": str(exc)}
+
+        if task.tool == "news_rag" and isinstance(tool_output, dict) and tool_output.get("hits"):
+            emit(
+                {
+                    "type": "rag_hits",
+                    "id": task.id,
+                    "count": len(tool_output["hits"]),
+                    "timings_ms": tool_output.get("timings_ms", {}),
+                    "hits": [
+                        {
+                            "citation": h.get("citation"),
+                            "ticker": h.get("ticker"),
+                            "title": h.get("title"),
+                            "source": h.get("source"),
+                            "score": h.get("score"),
+                        }
+                        for h in tool_output["hits"][:5]
+                    ],
+                }
+            )
 
         try:
             interp = self._llm(

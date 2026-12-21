@@ -30,3 +30,9 @@ class RecommendRequest(BaseModel):
 class ChartRequest(BaseModel):
     ticker: str = Field(..., min_length=1)
     period: str = "3mo"
+
+
+class RagIngestRequest(BaseModel):
+    include_news: bool = True
+    per_ticker: int = Field(default=4, ge=1, le=20)
+    save_index: bool = True

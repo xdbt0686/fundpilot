@@ -16,6 +16,7 @@ dependencies = [
     "requests>=2.31.0",
     "yfinance>=0.2.40",
     "pandas>=2.0.0",
+    "numpy>=1.26.0",
     "sqlalchemy[asyncio]>=2.0.30",
     "aiosqlite>=0.20.0",
 ]
@@ -28,6 +29,10 @@ chart = [
 ml = [
     "torch>=2.1.0",
 ]
+rag = [
+    "sentence-transformers>=3.0.0",
+    "faiss-cpu>=1.8.0",
+]
 windows = [
     "win10toast>=0.9; sys_platform == 'win32'",
 ]
@@ -37,7 +42,7 @@ dev = [
     "ruff>=0.6.0",
 ]
 all = [
-    "fundpilot[chart,ml,windows,dev]",
+    "fundpilot[chart,ml,rag,windows,dev]",
 ]
 
 [project.scripts]
@@ -67,5 +72,6 @@ ignore = ["E501", "RUF001", "RUF002", "RUF003"]
 "web_main.py" = ["E402"]
 "run_monitor_loop.py" = ["E402"]
 "run_monitor_once.py" = ["E402"]
+"evals/*.py" = ["E402"]
 
 

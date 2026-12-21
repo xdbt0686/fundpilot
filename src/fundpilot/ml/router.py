@@ -160,6 +160,19 @@ class Router:
             except Exception as exc:
                 extra["portfolio_error"] = str(exc)
 
+        else:
+            try:
+                from fundpilot.rag.retriever import get_retriever
+
+                ticker_filter = mentioned[0] if len(mentioned) == 1 else None
+                retrieval = get_retriever().search(
+                    question, top_k=3, ticker=ticker_filter, min_score=0.05
+                )
+                if retrieval.hits:
+                    extra["rag_evidence"] = retrieval.to_dict()
+            except Exception as exc:
+                logger.debug("RAG enrichment skipped: %s", exc)
+
         return {
             "intent": intent,
             "tickers": tickers,

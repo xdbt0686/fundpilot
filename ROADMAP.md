@@ -97,7 +97,8 @@ flowchart TB
    - **稀疏召回**：BM25（中英文分词：英文保留代码/缩写如 `VUAG`/`TER`，中文支持字符/词切分），精准匹配代码与专有名词；
    - **稠密召回**：本地轻量嵌入模型（如 `BAAI/bge-small-zh-v1.5` 或 `bge-m3`），**支持 RTX 4060 CUDA FP16 批量推理 + CPU 自动降级**，FAISS / NumPy 持久化向量索引；
    - **融合与时间衰减**：Reciprocal Rank Fusion（RRF）融合稀疏与稠密排序，并对金融新闻引入指数时间衰减加权；
-   - **Cross-Encoder 精排**：使用 `bge-reranker-base`（CUDA FP16 加速，显存按需加载/释放）对 Top-20 候选精排取 Top-5。
+   - **Cross-Encoder 精排**：使用 `bge-reranker-base`（CUDA FP16 加速，显存按需加载/释放）对 Top-20 候选精排取 Top-5；
+   - **语义缓存（Semantic Cache）**：基于同一 Embedder 在 TTL 内缓存高相似度问答（余弦相似度 ≥ 0.92），高频重复提问毫秒级命中，降低大模型延迟与算力消耗。
 3. **Agent 集成与 Critic 引用核查**
    - 在 Planner / Executor 中注册新工具 `news_rag`；
    - Prompt 要求引用来源标号 `[1][2]`；Critic 规则层新增 **Citation Grounding Check**（校验回答引用的 `[n]` 是否真实存在、禁止无依据编造新闻事件）；
@@ -126,7 +127,8 @@ flowchart TB
      - `v3`: **语义向量特征 + PyTorch AMP 混合精度分类头 + OOD 未知意图拒识（熵/置信度校准）**；
    - 支持导出 **ONNX Runtime** 推理，产出 CPU / CUDA / ONNX 的准确率、Macro-F1 与 P99 延迟（ms）对比表。
 4. **M3 交付验收标准（写入 `evals/cuda_benchmark.py` & `evals/router_benchmark.py`）**
-   - 实测并记录 RTX 4060 上 10k / 50k / 100k 路径模拟的 CPU vs CUDA 耗时、加速比与峰值显存占用（确保数值误差在浮点容差范围内）；
+   - 实测并记录 RTX 4060 上 10k / 50k / 100k 路径模拟的 CPU vs CUDA 耗时、加速比与峰值显存占用（必须含 Warm-up 预热、多轮统计显著性与 CPU/GPU 数值一致性断言）；
+   - 使用 `torch.profiler` 剖析 CPU 调度、CUDA Kernel 与 H2D/D2H 拷贝占比，写入 `docs/BENCHMARKS.md`；
    - 无 GPU 环境自动无缝降级到 CPU 且全部单元测试通过。
 
 ---
@@ -136,8 +138,9 @@ flowchart TB
 **核心目标**：让简历上的每一个数字都可一键复现，并补齐生产部署形态。
 
 1. **统一离线评测框架（`evals/agent_eval.py`）**
-   - 构建 60–100 条端到端黄金问题集（行情数值、多 ETF 对比、新闻归因、风险模拟、越界拒答）；
-   - 对比 `单轮 LLM` vs `Planner+Executor` vs `完整三层 (+Critic)` 的**数值/方向幻觉率、引用合规率、P50/P95 延迟**，自动生成 `docs/BENCHMARKS.md`。
+   - 构建 60–100 条端到端黄金问题集（行情数值、多 ETF 对比、新闻归因、风险模拟、**10–15 条显式越界拒答题**）；
+   - 对比 `单轮 LLM` vs `Planner+Executor` vs `完整三层 (+Critic)` 的**数值/方向幻觉率、引用合规率、正确拒答率、P50/P95 延迟**，自动生成 `docs/BENCHMARKS.md`；
+   - 维护 `docs/DESIGN_TRADEOFFS.md`（真实架构取舍与踩坑复盘日志）。
 2. **事件驱动通信与缓存解耦（`src/fundpilot/infra/`）**
    - 引入可选 **Redis**（行情快照 TTL 缓存 + Pub/Sub 推送行情与告警事件给 WebSocket，替代磁盘文件轮询），在无 Redis 时优雅回退内存/本地模式；
    - 监控采集增加指数退避重试与告警冷却去重。

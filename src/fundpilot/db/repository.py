@@ -9,7 +9,7 @@ from typing import Any
 from sqlalchemy import desc, func, select
 
 from fundpilot.config import parse_iso_utc, utc_now
-from fundpilot.db.models import AgentRun, AlertRecord, PriceSnapshot
+from fundpilot.db.models import AgentRun, AlertRecord, PriceSnapshot, RagDocumentRecord
 from fundpilot.db.session import DatabaseManager, get_db_manager
 
 
@@ -223,3 +223,66 @@ class FundPilotRepository:
             "persisted_snapshots": int(snapshot_count),
             "persisted_alerts": int(alert_count),
         }
+
+    # ── RAG Documents ─────────────────────────────────────────────────────────
+
+    async def upsert_rag_documents(self, docs: list[dict[str, Any]]) -> int:
+        """Idempotently persist source documents deduplicated by doc_id."""
+        if not docs:
+            return 0
+        incoming_ids = [str(d["doc_id"]) for d in docs if d.get("doc_id")]
+        if not incoming_ids:
+            return 0
+
+        async with self.db.session() as sess:
+            existing_rows = (
+                await sess.execute(
+                    select(RagDocumentRecord.doc_id).where(RagDocumentRecord.doc_id.in_(incoming_ids))
+                )
+            ).scalars().all()
+            existing = set(existing_rows)
+
+            to_insert = []
+            for d in docs:
+                doc_id = str(d.get("doc_id") or "")
+                if not doc_id or doc_id in existing:
+                    continue
+                existing.add(doc_id)
+                to_insert.append(
+                    RagDocumentRecord(
+                        doc_id=doc_id,
+                        ticker=d.get("ticker"),
+                        title=str(d.get("title") or "")[:300],
+                        source=str(d.get("source") or "")[:120],
+                        url=str(d.get("url") or ""),
+                        published_at=parse_iso_utc(d.get("published_at")),
+                        content=str(d.get("content") or ""),
+                        created_at=utc_now(),
+                    )
+                )
+            if to_insert:
+                sess.add_all(to_insert)
+            return len(to_insert)
+
+    async def list_rag_documents(
+        self,
+        ticker: str | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        async with self.db.session() as sess:
+            stmt = select(RagDocumentRecord).order_by(desc(RagDocumentRecord.created_at)).limit(limit)
+            if ticker:
+                stmt = stmt.where(RagDocumentRecord.ticker == ticker.upper().strip())
+            rows = (await sess.execute(stmt)).scalars().all()
+        return [
+            {
+                "doc_id": r.doc_id,
+                "ticker": r.ticker,
+                "title": r.title,
+                "source": r.source,
+                "url": r.url,
+                "published_at": r.published_at.isoformat() if r.published_at else None,
+                "content": r.content,
+            }
+            for r in rows
+        ]

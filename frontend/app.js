@@ -569,8 +569,12 @@
             continue;
           }
 
-          if (ev.type === "route") {
+          if (ev.type === "cache_hit") {
+            upsertTraceChip("cache", `Cache HIT (${Math.round((ev.similarity || 1) * 100)}%)`, "done");
+          } else if (ev.type === "route") {
             upsertTraceChip("route", `intent:${ev.intent}`, "done");
+          } else if (ev.type === "rag_hits") {
+            upsertTraceChip(`rag-${ev.id}`, `RAG ${ev.count} hits`, "done");
           } else if (ev.type === "plan_start") {
             upsertTraceChip("plan", "Planner…", "running");
           } else if (ev.type === "plan") {

@@ -30,6 +30,8 @@ DATA_DIR: Path = BASE_DIR / "data"
 FRONTEND_DIR: Path = BASE_DIR / "frontend"
 CHARTS_DIR: Path = DATA_DIR / "charts"
 INTENT_MODEL_DIR: Path = DATA_DIR / "intent_model"
+RAG_INDEX_DIR: Path = DATA_DIR / "rag_index"
+DOCS_DIR: Path = DATA_DIR / "docs"
 
 ETFS_FILE: Path = DATA_DIR / "etfs.json"
 WATCHLIST_FILE: Path = DATA_DIR / "watchlist.json"
@@ -69,6 +71,19 @@ def get_ollama_timeout() -> float | None:
         return val if val > 0 else None
     except ValueError:
         return None
+
+
+def get_embed_model_name() -> str:
+    return os.getenv("FUNDPILOT_EMBED_MODEL", "BAAI/bge-small-zh-v1.5")
+
+
+def get_rerank_model_name() -> str:
+    return os.getenv("FUNDPILOT_RERANK_MODEL", "BAAI/bge-reranker-base")
+
+
+def get_rag_backend() -> str:
+    """'auto' (use CUDA/CPU sentence-transformers if installed else hashing), 'neural', or 'light'."""
+    return os.getenv("FUNDPILOT_RAG_BACKEND", "auto").strip().lower()
 
 
 # ── Monitor Settings ──────────────────────────────────────────────────────────

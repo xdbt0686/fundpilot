@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -16,6 +17,28 @@ LLMCallable = Callable[[str, str], str]
 
 _UP_KEYWORDS = ("上涨", "涨幅", "走强", "上行", "rose", "rallied", "gained", "climbed", "higher")
 _DOWN_KEYWORDS = ("下跌", "跌幅", "走弱", "下行", "fell", "dropped", "declined", "slipped", "lower")
+_CITATION_TAG_RE = re.compile(r"\[(\d+)\]")
+
+
+def check_citations(answer: str, raw_data: dict[str, Any]) -> list[str]:
+    """Verify inline citation tags like [1], [2] exist in retrieved news_rag passages."""
+    max_citation = 0
+    has_rag_output = False
+    for tool_output in raw_data.values():
+        if isinstance(tool_output, dict) and isinstance(tool_output.get("hits"), list):
+            has_rag_output = True
+            max_citation = max(max_citation, len(tool_output["hits"]))
+
+    if not has_rag_output:
+        return []
+
+    cited_nums = sorted({int(m) for m in _CITATION_TAG_RE.findall(answer)})
+    invalid = [n for n in cited_nums if n < 1 or n > max_citation]
+    if not invalid:
+        return []
+    return [
+        f"回答引用了不存在的证据编号 {invalid}（实际检索命中 {max_citation} 条证据）"
+    ]
 
 
 @dataclass
@@ -56,7 +79,7 @@ def rule_based_check(answer: str, raw_data: dict[str, Any]) -> list[str]:
             elif pct_val < -0.5 and rose_mentioned and not fell_mentioned:
                 issues.append(f"{ticker} 今日实际下跌 {pct_val:+.2f}%，但回答描述为上涨")
 
-    return issues
+    return issues + check_citations(answer, raw_data)
 
 
 class Critic:

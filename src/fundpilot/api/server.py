@@ -10,7 +10,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, StreamingResponse
@@ -21,11 +21,18 @@ from fundpilot.agent.event_agent import EventAgent
 from fundpilot.agent.orchestrator import Orchestrator
 from fundpilot.analytics.chart import plot_kline
 from fundpilot.api.process_manager import MonitorProcessManager
-from fundpilot.api.schemas import AskRequest, ChartRequest, InspectRequest, RecommendRequest
+from fundpilot.api.schemas import (
+    AskRequest,
+    ChartRequest,
+    InspectRequest,
+    RagIngestRequest,
+    RecommendRequest,
+)
 from fundpilot.config import (
     FRONTEND_DIR,
     LAST_SNAPSHOT_FILE,
     MONITOR_STATE_FILE,
+    RAG_INDEX_DIR,
     load_json,
     load_settings,
     load_watchlist,
@@ -38,6 +45,13 @@ from fundpilot.llm.client import ask_llm, stream_llm, strip_meta_commentary
 from fundpilot.llm.prompts import build_recommend_prompt, get_recommend_system
 from fundpilot.ml.router import Router
 from fundpilot.monitor.poller import get_fresh_or_poll, poll_once
+from fundpilot.rag.ingest import (
+    build_etf_profile_documents,
+    fetch_watchlist_news,
+    load_local_markdown_documents,
+)
+from fundpilot.rag.retriever import HybridRetriever, RetrievalMode, get_retriever
+from fundpilot.rag.semantic_cache import SemanticCache
 from fundpilot.rules.recommendation_rules import evaluate_all
 from fundpilot.rules.trigger_rules import evaluate_triggers
 
@@ -58,11 +72,27 @@ def _sse_format(event: dict[str, Any]) -> str:
 def create_app(
     process_manager: MonitorProcessManager | None = None,
     db_manager: DatabaseManager | None = None,
+    retriever: HybridRetriever | None = None,
+    semantic_cache: SemanticCache | None = None,
 ) -> FastAPI:
     """Create and configure the FundPilot FastAPI application."""
     manager = process_manager or MonitorProcessManager()
     db = db_manager or get_db_manager()
     repo = FundPilotRepository(db)
+    rag_retriever = retriever
+    sem_cache = semantic_cache
+
+    def _get_rag() -> HybridRetriever:
+        nonlocal rag_retriever
+        if rag_retriever is None:
+            rag_retriever = get_retriever()
+        return rag_retriever
+
+    def _get_cache() -> SemanticCache:
+        nonlocal sem_cache
+        if sem_cache is None:
+            sem_cache = SemanticCache(embedder=_get_rag().embedder)
+        return sem_cache
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -169,6 +199,68 @@ def create_app(
             "history": await repo.get_price_history(ticker.upper(), limit=limit),
         }
 
+    # ── Hybrid RAG Endpoints ──────────────────────────────────────────────────
+
+    @application.get("/api/rag/stats")
+    async def rag_stats():
+        return {
+            "retriever": _get_rag().stats(),
+            "semantic_cache": _get_cache().stats(),
+        }
+
+    @application.get("/api/rag/search")
+    async def rag_search(
+        q: str = Query(..., min_length=1),
+        mode: Annotated[RetrievalMode, Query()] = "hybrid_rerank",
+        top_k: int = Query(default=5, ge=1, le=20),
+        ticker: str | None = Query(default=None),
+    ):
+        result = await asyncio.to_thread(
+            _get_rag().search, q, top_k=top_k, mode=mode, ticker=ticker
+        )
+        return result.to_dict()
+
+    @application.post("/api/rag/ingest")
+    async def rag_ingest(req: RagIngestRequest):
+        try:
+            watchlist = load_watchlist()
+
+            def _collect():
+                docs = build_etf_profile_documents() + load_local_markdown_documents()
+                if req.include_news:
+                    docs.extend(fetch_watchlist_news(watchlist, per_ticker=req.per_ticker))
+                chunk_count = _get_rag().index_documents(docs)
+                if req.save_index:
+                    _get_rag().save(RAG_INDEX_DIR)
+                _get_cache().clear()
+                return docs, chunk_count
+
+            docs, chunk_count = await asyncio.to_thread(_collect)
+            persisted = await repo.upsert_rag_documents(
+                [
+                    {
+                        "doc_id": d.doc_id,
+                        "ticker": d.ticker,
+                        "title": d.title,
+                        "source": d.source,
+                        "url": d.url,
+                        "published_at": d.published_at,
+                        "content": d.content,
+                    }
+                    for d in docs
+                ]
+            )
+            return {
+                "ok": True,
+                "documents_indexed": len(docs),
+                "new_documents_persisted": persisted,
+                "chunks_indexed": chunk_count,
+                "stats": _get_rag().stats(),
+            }
+        except Exception as exc:
+            logger.exception("/api/rag/ingest failed")
+            raise HTTPException(500, str(exc)) from exc
+
     # ── AI Actions (Blocking + SSE Streaming) ─────────────────────────────────
 
     @application.post("/api/ask")
@@ -177,6 +269,27 @@ def create_app(
         if not question:
             raise HTTPException(400, "question cannot be empty")
         started = time.perf_counter()
+
+        if not req.force_refresh:
+            cached, sim = _get_cache().get(question, mode=req.mode, lang=req.lang)
+            if cached is not None:
+                latency_ms = int((time.perf_counter() - started) * 1000)
+                cached["cache_hit"] = True
+                cached["cache_similarity"] = sim
+                cached["latency_ms"] = latency_ms
+                await repo.record_agent_run(
+                    mode=cached["mode"],
+                    lang=req.lang,
+                    question=question,
+                    final_answer=cached.get("ai_text", ""),
+                    latency_ms=latency_ms,
+                    intent=cached.get("intent"),
+                    plan=cached.get("plan"),
+                    attempts=int(cached.get("attempts", 1)),
+                    critic_passed=cached.get("critic_passed"),
+                )
+                return cached
+
         try:
             watchlist = load_watchlist()
 
@@ -196,6 +309,7 @@ def create_app(
                         "dag_layers": result.get("dag_layers", []),
                         "attempts": result.get("attempts", 1),
                         "critic_passed": result.get("critic_passed", False),
+                        "cache_hit": False,
                         "snapshot": poll,
                     }
 
@@ -210,12 +324,14 @@ def create_app(
                     "mode": "fast",
                     "intent": route.get("intent", "ask"),
                     "ai_text": result.get("ai_text") or "（无回答）",
+                    "cache_hit": False,
                     "snapshot": poll,
                 }
 
             payload = await asyncio.to_thread(_run)
             latency_ms = int((time.perf_counter() - started) * 1000)
             payload["latency_ms"] = latency_ms
+            _get_cache().put(question, payload, mode=req.mode, lang=req.lang)
 
             await repo.record_agent_run(
                 mode=payload["mode"],
@@ -254,6 +370,30 @@ def create_app(
             loop = asyncio.get_running_loop()
             queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
             started = time.perf_counter()
+
+            if not req.force_refresh:
+                cached, sim = _get_cache().get(question, mode=req.mode, lang=req.lang)
+                if cached is not None:
+                    latency_ms = int((time.perf_counter() - started) * 1000)
+                    cached["cache_hit"] = True
+                    cached["cache_similarity"] = sim
+                    cached["latency_ms"] = latency_ms
+                    yield _sse_format({"type": "cache_hit", "similarity": sim})
+                    yield _sse_format({"type": "token", "delta": cached.get("ai_text", "")})
+                    await repo.record_agent_run(
+                        mode=cached["mode"],
+                        lang=req.lang,
+                        question=question,
+                        final_answer=cached.get("ai_text", ""),
+                        latency_ms=latency_ms,
+                        intent=cached.get("intent"),
+                        plan=cached.get("plan"),
+                        attempts=int(cached.get("attempts", 1)),
+                        critic_passed=cached.get("critic_passed"),
+                    )
+                    yield _sse_format({"type": "done", **cached})
+                    return
+
             watchlist = load_watchlist()
 
             def _push(event: dict[str, Any]) -> None:
@@ -335,6 +475,8 @@ def create_app(
             if "payload" in result_holder:
                 payload = result_holder["payload"]
                 payload["latency_ms"] = latency_ms
+                payload["cache_hit"] = False
+                _get_cache().put(question, payload, mode=req.mode, lang=req.lang)
                 await repo.record_agent_run(
                     mode=payload["mode"],
                     lang=req.lang,

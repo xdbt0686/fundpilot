@@ -25,6 +25,7 @@ VALID_TOOLS = frozenset(
         "alert",
         "history",
         "chart",
+        "news_rag",
         "synthesize",
     }
 )

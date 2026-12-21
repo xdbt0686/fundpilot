@@ -92,8 +92,10 @@ def get_ask_system(lang: str = "zh") -> str:
         "4. Be direct, practical, and monitoring-oriented.\n"
         "5. For comparisons, focus on current movement, overlap, exposure style, and monitoring implications.\n"
         "6. Do not give overconfident financial predictions.\n"
-        f"7. {_lang_rule(lang)}\n"
-        f"8. {_NO_META}"
+        "7. If retrieved evidence ([1], [2], ...) is provided, cite source numbers inline like [1]. "
+        "If neither market data nor retrieved evidence answers the question, explicitly say the current data lacks sufficient information instead of guessing.\n"
+        f"8. {_lang_rule(lang)}\n"
+        f"9. {_NO_META}"
     ).strip()
 
 
@@ -245,6 +247,7 @@ def get_planner_system(lang: str = "zh") -> str:
         "- alert     : run trigger rules on current data to detect notable moves or reversals\n"
         "- history   : fetch OHLCV history and trend summary (args: ticker, optional period)\n"
         "- chart     : generate candlestick chart and history summary (args: ticker, optional period)\n"
+        "- news_rag  : search financial news & ETF factsheet passages via Hybrid RAG (args: query, optional ticker)\n"
         "- synthesize: combine all previous results into a final answer (no external tool)\n\n"
         "Rules:\n"
         "- Output ONLY a valid JSON array, no extra text.\n"
@@ -312,8 +315,9 @@ def get_synthesizer_system(lang: str = "zh") -> str:
         "2. Reference the subtask findings as evidence.\n"
         "3. Be structured, practical, and monitoring-oriented.\n"
         "4. Do not invent new data or contradict the findings.\n"
-        f"5. {_lang_rule(lang)}\n"
-        f"6. {_NO_META}"
+        "5. When citing news_rag evidence, only use valid inline citation tags like [1], [2] that exist in the subtask findings. If evidence is missing, explicitly state that.\n"
+        f"6. {_lang_rule(lang)}\n"
+        f"7. {_NO_META}"
     )
 
 
