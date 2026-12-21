@@ -44,3 +44,14 @@
 - **Failure**: On the first live RTX 4060 GPU evaluation (`sentence-transformers 6.3` + `BAAI/bge-reranker-base`), in-domain retrieval reached **95.0% Precision@1 / 97.5% Recall@5**, yet **OOD abstention accuracy dropped to 0.0%**.
 - **Root Cause**: `CrossEncoder.predict()` already applies `Sigmoid` internally to produce `[0, 1]` probabilities; applying a second `_sigmoid()` inside `HybridRetriever` mapped near-zero irrelevant scores (`0.001`) up to `~0.50`, exceeding the `0.25` abstention threshold on every single out-of-domain query.
 - **Fix**: Explicitly pass `activation_fn=torch.nn.Sigmoid()` inside `CrossEncoderReranker.score()` and remove the redundant second sigmoid in `HybridRetriever`, proving why live GPU evaluation catches bugs that mocked unit tests cannot.
+
+---
+
+## 4. RTX 4060 CUDA Monte Carlo: Mixed-Precision & Chunked VRAM Design (M3)
+
+- **Problem**: Simulating 100,000 correlated paths × 252 trading days × 10 assets creates a `(100_000, 252, 10)` shock tensor (~1.0 GB in FP32 before intermediate allocations). Naively running `cumprod` on GPU risks both precision drift and OOM spikes alongside Ollama on an 8 GB VRAM GPU.
+- **Engineering Choices**:
+  1. **Chunked GPU Batching (`chunk_size=50_000`) + Explicit `torch.cuda.empty_cache()`**: Caps peak VRAM at **1,690.8 MB (FP16)** / **2,171.4 MB (FP32)** for 100k paths, leaving comfortable headroom on RTX 4060 (8 GB).
+  2. **Mixed-Precision Split**: Generate correlated Cholesky shocks (`z @ L^T + drift`) in **FP16**, then cast to **FP32** and accumulate wealth in **log-space (`cumsum(log1p(...))` → `exp`)** instead of raw `cumprod`. This achieves **64.8x speedup** over NumPy CPU (`3870 ms → 59.7 ms`) while keeping 100k-path VaR(95%) numerical discrepancy at just **0.14 pp**.
+  3. **End-to-End GPU Simplex Sampling**: Efficient Frontier weights are sampled directly on GPU via Dirichlet `-log(U) / sum` without host-to-device copy overhead (`7.83 ms → 0.88 ms`, **8.9x speedup**).
+  4. **`torch.profiler` Findings**: Kernel profiling confirms compute is dominated by `ampere_sgemm` (`aten::mm`, 6.25 ms), `aten::add` (5.10 ms), and `expm1` (4.50 ms), with minimal Python/CPU dispatch overhead (< 0.25 ms).

@@ -28,6 +28,7 @@ from fundpilot.api.schemas import (
     InspectRequest,
     RagIngestRequest,
     RecommendRequest,
+    RiskSimRequest,
 )
 from fundpilot.config import (
     FRONTEND_DIR,
@@ -46,6 +47,13 @@ from fundpilot.llm.client import ask_llm, stream_llm, strip_meta_commentary
 from fundpilot.llm.prompts import build_recommend_prompt, get_recommend_system
 from fundpilot.ml.router import Router
 from fundpilot.monitor.poller import get_fresh_or_poll, poll_once
+from fundpilot.quant.metrics import (
+    compute_asset_risk_metrics,
+    compute_correlation_matrix,
+    compute_log_returns,
+    fetch_close_matrix,
+)
+from fundpilot.quant.monte_carlo import simulate_efficient_frontier, simulate_portfolio_mc
 from fundpilot.rag.ingest import (
     build_etf_profile_documents,
     fetch_watchlist_news,
@@ -218,6 +226,82 @@ def create_app(
             "ticker": ticker.upper(),
             "history": await repo.get_price_history(ticker.upper(), limit=limit),
         }
+
+    # ── Quantitative Risk & CUDA Monte Carlo Endpoints ────────────────────────
+
+    @application.get("/api/quant/correlation")
+    async def quant_correlation(
+        tickers: str | None = Query(default=None, description="Comma-separated ticker list"),
+        period: str = Query(default="6mo"),
+    ):
+        try:
+            if tickers:
+                chosen = [t.upper().strip() for t in tickers.split(",") if t.strip()][:15]
+            else:
+                focus = await repo.list_focus_tickers()
+                chosen = focus[:12] if len(focus) >= 2 else load_watchlist()[:8]
+
+            def _compute():
+                prices_df = fetch_close_matrix(chosen, period=period)
+                if prices_df.empty or len(prices_df) < 10:
+                    return {"tickers": [], "matrix": [], "asset_metrics": {}, "trading_days": 0}
+                return {
+                    **compute_correlation_matrix(prices_df),
+                    "asset_metrics": compute_asset_risk_metrics(prices_df),
+                }
+
+            return await asyncio.to_thread(_compute)
+        except Exception as exc:
+            logger.exception("/api/quant/correlation failed")
+            raise HTTPException(500, str(exc)) from exc
+
+    @application.post("/api/quant/risk")
+    async def quant_risk_simulation(req: RiskSimRequest):
+        """Run correlated Monte Carlo VaR/CVaR, Efficient Frontier, and real correlation matrix."""
+        try:
+            if req.tickers:
+                chosen = [t.upper().strip() for t in req.tickers if t.strip()][:15]
+            else:
+                focus = await repo.list_focus_tickers()
+                chosen = focus[:12] if len(focus) >= 2 else load_watchlist()[:6]
+
+            def _compute():
+                prices_df = fetch_close_matrix(chosen, period=req.period)
+                if prices_df.empty or len(prices_df) < 15:
+                    raise ValueError(f"Insufficient historical price data for {chosen}")
+                log_ret = compute_log_returns(prices_df)
+                cols = list(log_ret.columns)
+                mu = log_ret.mean().to_numpy()
+                cov = log_ret.cov().to_numpy()
+
+                mc = simulate_portfolio_mc(
+                    cols,
+                    mu,
+                    cov,
+                    weights=req.weights,
+                    n_paths=req.n_paths,
+                    horizon_days=req.horizon_days,
+                    backend=req.backend,
+                    precision=req.precision,
+                )
+                frontier = simulate_efficient_frontier(
+                    cols, mu, cov, n_portfolios=50_000, backend=req.backend
+                )
+                return {
+                    "period": req.period,
+                    "trading_days": len(log_ret),
+                    "monte_carlo": mc.to_dict(),
+                    "efficient_frontier": frontier,
+                    "correlation": compute_correlation_matrix(prices_df),
+                    "asset_metrics": compute_asset_risk_metrics(prices_df),
+                }
+
+            return await asyncio.to_thread(_compute)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:
+            logger.exception("/api/quant/risk failed")
+            raise HTTPException(500, str(exc)) from exc
 
     # ── Hybrid RAG Endpoints ──────────────────────────────────────────────────
 

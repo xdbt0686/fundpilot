@@ -248,6 +248,7 @@ def get_planner_system(lang: str = "zh") -> str:
         "- history   : fetch OHLCV history and trend summary (args: ticker, optional period)\n"
         "- chart     : generate candlestick chart and history summary (args: ticker, optional period)\n"
         "- news_rag  : search financial news & ETF factsheet passages via Hybrid RAG (args: query, optional ticker)\n"
+        "- risk_sim  : run CUDA/CPU Monte Carlo VaR/CVaR, max drawdown, correlation matrix & efficient frontier (args: optional tickers, optional period, optional n_paths)\n"
         "- synthesize: combine all previous results into a final answer (no external tool)\n\n"
         "Rules:\n"
         "- Output ONLY a valid JSON array, no extra text.\n"

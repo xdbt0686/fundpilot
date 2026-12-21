@@ -92,6 +92,7 @@
 
         <div class="btn-row">
           <button type="button" class="btn btn-primary" id="btn-recommend" data-i18n="btn_recommend">智能评分</button>
+          <button type="button" class="btn btn-neutral" id="btn-risk-sim" data-i18n="btn_risk_sim">组合风控</button>
           <button type="button" class="btn btn-neutral" id="btn-focus-ask" data-i18n="btn_focus_ask">分析重点关注</button>
           <button type="button" class="btn btn-neutral" id="btn-rag-ingest" data-i18n="btn_rag_ingest">更新知识库</button>
         </div>
@@ -180,6 +181,18 @@
       </div>
       <div id="obs-summary" class="obs-summary"></div>
       <div id="obs-content" class="obs-content"></div>
+    </div>
+  </div>
+
+  <!-- Quant Risk & Correlation Heatmap Modal -->
+  <div id="risk-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <span class="panel-title" data-i18n="risk_title">CUDA 蒙特卡洛组合风控 & 相关性热力图</span>
+        <button type="button" id="risk-close" class="btn btn-neutral btn-xs">✕</button>
+      </div>
+      <div id="risk-summary" class="obs-summary"></div>
+      <div id="risk-content" class="obs-content"></div>
     </div>
   </div>
 

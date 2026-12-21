@@ -30,6 +30,11 @@
       btn_q1: "谁最值得盯",
       btn_q2: "差异对比",
       btn_recommend: "智能评分",
+      btn_risk_sim: "组合风控",
+      risk_title: "CUDA 蒙特卡洛组合风控 & 相关性热力图",
+      risk_running: "正在运行 100,000 路径蒙特卡洛风控模拟…",
+      risk_done: "组合风控模拟完成",
+      risk_fail: "组合风控模拟失败",
       btn_focus_ask: "分析重点关注",
       focus_only: "★ 仅看重点",
       focus_empty_hint: "请先在右下角表格中点击 ☆ 标星选择重点关注标的",
@@ -103,6 +108,11 @@
       btn_q1: "Who to Watch",
       btn_q2: "Compare ETFs",
       btn_recommend: "Recommend",
+      btn_risk_sim: "Risk Sim",
+      risk_title: "CUDA Monte Carlo Risk & Correlation Heatmap",
+      risk_running: "Running 100,000-path Monte Carlo simulation…",
+      risk_done: "Risk simulation complete",
+      risk_fail: "Risk simulation failed",
       btn_focus_ask: "Analyze Focused",
       focus_only: "★ Focus Only",
       focus_empty_hint: "Click ☆ next to any ticker in the table to star your focus list first",
@@ -182,6 +192,9 @@
     obsModal: $("obs-modal"),
     obsSummary: $("obs-summary"),
     obsContent: $("obs-content"),
+    riskModal: $("risk-modal"),
+    riskSummary: $("risk-summary"),
+    riskContent: $("risk-content"),
     tableBody: $("table-body"),
     snapshotMeta: $("snapshot-meta"),
     monitorDot: $("monitor-dot"),
@@ -366,6 +379,112 @@
     }
   }
 
+  function corrBgColor(v) {
+    const n = Number(v);
+    if (Number.isNaN(n)) return "transparent";
+    const alpha = Math.min(0.65, Math.abs(n) * 0.65);
+    return n >= 0 ? `rgba(248, 81, 73, ${alpha.toFixed(2)})` : `rgba(56, 139, 253, ${alpha.toFixed(2)})`;
+  }
+
+  async function runRiskSimulation() {
+    setBusy(true);
+    setStatus(t("risk_running"));
+    el.riskModal.classList.remove("hidden");
+    el.riskSummary.innerHTML = `<span>${escapeHtml(t("risk_running"))}</span>`;
+    el.riskContent.innerHTML = `<div class="obs-row"><span class="spinner"></span> ${escapeHtml(t("risk_running"))}</div>`;
+
+    try {
+      const focusList = Array.from(state.focusSet);
+      const body = {
+        tickers: focusList.length >= 2 ? focusList : null,
+        period: "1y",
+        n_paths: 100000,
+        horizon_days: 252,
+        backend: "auto",
+      };
+      const data = await apiJson("/api/quant/risk", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+
+      const mc = data.monte_carlo;
+      const ef = data.efficient_frontier;
+      const corr = data.correlation;
+      const assets = data.asset_metrics || {};
+
+      el.riskSummary.innerHTML = [
+        `<span>Backend: ${escapeHtml(mc.backend_used)} (${escapeHtml(mc.device_name)})</span>`,
+        `<span>Paths: ${mc.n_paths.toLocaleString()} × ${mc.horizon_days}d</span>`,
+        `<span>MC Time: ${mc.elapsed_ms}ms</span>`,
+        `<span>Frontier (50k): ${ef.elapsed_ms}ms</span>`,
+        mc.peak_vram_mb ? `<span>Peak VRAM: ${mc.peak_vram_mb}MB</span>` : "",
+      ]
+        .filter(Boolean)
+        .join("");
+
+      const kpisHtml = `
+        <div class="risk-grid">
+          <div class="risk-kpi"><div class="risk-kpi-label">Expected 1Y Return</div><div class="risk-kpi-val ${mc.expected_return_pct >= 0 ? "pos" : "neg"}">${mc.expected_return_pct >= 0 ? "+" : ""}${mc.expected_return_pct}%</div></div>
+          <div class="risk-kpi"><div class="risk-kpi-label">VaR (95%)</div><div class="risk-kpi-val neg">-${mc.var_95_pct}%</div></div>
+          <div class="risk-kpi"><div class="risk-kpi-label">CVaR / ES (95%)</div><div class="risk-kpi-val neg">-${mc.cvar_95_pct}%</div></div>
+          <div class="risk-kpi"><div class="risk-kpi-label">VaR (99%)</div><div class="risk-kpi-val neg">-${mc.var_99_pct}%</div></div>
+          <div class="risk-kpi"><div class="risk-kpi-label">P95 Max Drawdown</div><div class="risk-kpi-val neg">${mc.p95_max_drawdown_pct}%</div></div>
+          <div class="risk-kpi"><div class="risk-kpi-label">Loss Probability</div><div class="risk-kpi-val">${mc.prob_loss_pct}%</div></div>
+        </div>`;
+
+      const fmtWeights = (obj) =>
+        Object.entries(obj || {})
+          .sort((a, b) => b[1] - a[1])
+          .map(([k, v]) => `${escapeHtml(k)} ${(Number(v) * 100).toFixed(1)}%`)
+          .join(" · ");
+
+      const efHtml = `
+        <div class="obs-row">
+          <div class="obs-row-top"><span>Efficient Frontier (50,000 random portfolios)</span><span>${escapeHtml(ef.backend_used)}</span></div>
+          <div class="obs-row-body"><strong>Max Sharpe (${ef.max_sharpe.sharpe_ratio})</strong> — Ret ${ef.max_sharpe.annual_return_pct}% / Vol ${ef.max_sharpe.annual_volatility_pct}%
+  Weights: ${fmtWeights(ef.max_sharpe.weights)}
+<strong>Min Volatility (${ef.min_volatility.annual_volatility_pct}%)</strong> — Ret ${ef.min_volatility.annual_return_pct}% / Sharpe ${ef.min_volatility.sharpe_ratio}
+  Weights: ${fmtWeights(ef.min_volatility.weights)}</div>
+        </div>`;
+
+      const corrHead = `<tr><th>Corr</th>${(corr.tickers || []).map((tk) => `<th>${escapeHtml(tk)}</th>`).join("")}</tr>`;
+      const corrBody = (corr.tickers || [])
+        .map((tk, i) => {
+          const row = (corr.matrix[i] || [])
+            .map((val) => `<td style="background:${corrBgColor(val)}">${Number(val).toFixed(2)}</td>`)
+            .join("");
+          return `<tr><th>${escapeHtml(tk)}</th>${row}</tr>`;
+        })
+        .join("");
+      const heatmapHtml = `
+        <div class="obs-row">
+          <div class="obs-row-top"><span>Empirical Log-Return Correlation Matrix (${corr.trading_days} trading days)</span><span>Red = High Corr / Blue = Hedge</span></div>
+          <div class="heatmap-wrap"><table class="heatmap-table"><thead>${corrHead}</thead><tbody>${corrBody}</tbody></table></div>
+        </div>`;
+
+      const assetRows = Object.entries(assets)
+        .map(
+          ([tk, m]) =>
+            `<tr><th>${escapeHtml(tk)}</th><td>${m.annual_return_pct}%</td><td>${m.annual_volatility_pct}%</td><td>${m.sharpe_ratio}</td><td>${m.max_drawdown_pct}%</td><td>${m.rsi_14 ?? "--"}</td></tr>`
+        )
+        .join("");
+      const metricsHtml = `
+        <div class="obs-row">
+          <div class="obs-row-top"><span>Asset Risk & Momentum Metrics</span><span>Period: ${escapeHtml(data.period)}</span></div>
+          <div class="heatmap-wrap"><table class="heatmap-table"><thead><tr><th>Ticker</th><th>Ann Ret</th><th>Ann Vol</th><th>Sharpe</th><th>Max DD</th><th>RSI(14)</th></tr></thead><tbody>${assetRows}</tbody></table></div>
+        </div>`;
+
+      el.riskContent.innerHTML = kpisHtml + efHtml + heatmapHtml + metricsHtml;
+      setStatus(`${t("risk_done")} (${mc.backend_used} · ${mc.elapsed_ms}ms)`);
+    } catch (err) {
+      el.riskContent.innerHTML = `<div class="obs-row">${escapeHtml(t("risk_fail"))}: ${escapeHtml(err.message)}</div>`;
+      setStatus(`${t("risk_fail")}: ${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function ingestRag() {
     setBusy(true);
     setStatus(t("rag_ingesting"));
@@ -395,7 +514,7 @@
   }
 
   function setBusy(busy) {
-    ["btn-ask", "btn-inspect", "btn-refresh", "btn-recommend", "btn-focus-ask", "btn-rag-ingest", "btn-q1", "btn-q2"].forEach((id) => {
+    ["btn-ask", "btn-inspect", "btn-refresh", "btn-recommend", "btn-risk-sim", "btn-focus-ask", "btn-rag-ingest", "btn-q1", "btn-q2"].forEach((id) => {
       const btn = $(id);
       if (btn) btn.disabled = busy;
     });
@@ -1006,6 +1125,13 @@
     $("btn-start").addEventListener("click", startMonitor);
     $("btn-stop").addEventListener("click", stopMonitor);
     $("btn-recommend").addEventListener("click", recommendAI);
+    $("btn-risk-sim").addEventListener("click", runRiskSimulation);
+    $("risk-close").addEventListener("click", () => {
+      el.riskModal.classList.add("hidden");
+    });
+    el.riskModal.addEventListener("click", (event) => {
+      if (event.target === el.riskModal) el.riskModal.classList.add("hidden");
+    });
     $("btn-rag-ingest").addEventListener("click", ingestRag);
     el.metricsPill.addEventListener("click", () => {
       el.obsModal.classList.remove("hidden");

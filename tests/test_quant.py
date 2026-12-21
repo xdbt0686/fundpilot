@@ -1,0 +1,149 @@
+"""Tests for M3 quant risk metrics, CPU/CUDA Monte Carlo parity, v3 semantic router, and API."""
+
+from __future__ import annotations
+
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+from fastapi.testclient import TestClient
+from fundpilot.api.server import create_app
+from fundpilot.db.session import DatabaseManager
+from fundpilot.ml.semantic_classifier import SemanticIntentClassifier
+from fundpilot.quant.metrics import (
+    compute_asset_risk_metrics,
+    compute_correlation_matrix,
+    compute_log_returns,
+)
+from fundpilot.quant.monte_carlo import (
+    simulate_efficient_frontier,
+    simulate_portfolio_mc,
+)
+from fundpilot.rag.embedder import HashingDenseEmbedder
+
+
+def _synthetic_prices(n_days: int = 120) -> pd.DataFrame:
+    rng = np.random.default_rng(7)
+    dates = pd.date_range("2025-01-01", periods=n_days, freq="B")
+    factor = rng.normal(0.0005, 0.01, size=n_days)
+    r_a = factor + rng.normal(0.0, 0.003, size=n_days)
+    r_b = 0.9 * factor + rng.normal(0.0, 0.004, size=n_days)
+    r_c = -0.6 * factor + rng.normal(0.0002, 0.008, size=n_days)
+    return pd.DataFrame(
+        {
+            "VUAG": 100.0 * np.exp(np.cumsum(r_a)),
+            "CSP1": 100.0 * np.exp(np.cumsum(r_b)),
+            "TLT": 100.0 * np.exp(np.cumsum(r_c)),
+        },
+        index=dates,
+    )
+
+
+def test_asset_risk_metrics_and_correlation_matrix():
+    df = _synthetic_prices(120)
+    metrics = compute_asset_risk_metrics(df)
+    assert set(metrics.keys()) == {"VUAG", "CSP1", "TLT"}
+    for item in metrics.values():
+        assert item["max_drawdown_pct"] <= 0.0
+        assert item["annual_volatility_pct"] > 0.0
+        assert 0.0 <= item["rsi_14"] <= 100.0
+        assert item["macd"]["macd"] is not None
+
+    corr = compute_correlation_matrix(df)
+    assert corr["tickers"] == ["VUAG", "CSP1", "TLT"]
+    # VUAG and CSP1 share positive factor; TLT is negatively correlated
+    assert corr["matrix"][0][1] > 0.6
+    assert corr["matrix"][0][2] < -0.2
+
+
+def test_monte_carlo_numpy_and_torch_statistical_parity():
+    df = _synthetic_prices(160)
+    log_ret = compute_log_returns(df)
+    tickers = list(log_ret.columns)
+    mu = log_ret.mean().to_numpy()
+    cov = log_ret.cov().to_numpy()
+
+    res_np = simulate_portfolio_mc(
+        tickers, mu, cov, n_paths=20_000, horizon_days=126, backend="numpy", seed=42
+    )
+    res_torch = simulate_portfolio_mc(
+        tickers, mu, cov, n_paths=20_000, horizon_days=126, backend="auto", seed=99
+    )
+
+    assert res_np.n_paths == 20_000
+    assert res_np.cvar_95_pct >= res_np.var_95_pct
+    assert res_np.var_99_pct >= res_np.var_95_pct
+    assert res_np.p95_max_drawdown_pct <= res_np.mean_max_drawdown_pct <= 0.0
+
+    # Distributions from independent Monte Carlo draws must match within ~1.5 percentage points
+    assert abs(res_np.expected_return_pct - res_torch.expected_return_pct) < 1.5
+    assert abs(res_np.var_95_pct - res_torch.var_95_pct) < 1.5
+
+
+def test_efficient_frontier_returns_normalized_weights():
+    df = _synthetic_prices(120)
+    log_ret = compute_log_returns(df)
+    ef = simulate_efficient_frontier(
+        list(log_ret.columns),
+        log_ret.mean().to_numpy(),
+        log_ret.cov().to_numpy(),
+        n_portfolios=5_000,
+        backend="auto",
+    )
+    w_sharpe = ef["max_sharpe"]["weights"]
+    w_minvol = ef["min_volatility"]["weights"]
+    assert abs(sum(w_sharpe.values()) - 1.0) < 1e-2
+    assert abs(sum(w_minvol.values()) - 1.0) < 1e-2
+    assert ef["min_volatility"]["annual_volatility_pct"] <= ef["max_sharpe"]["annual_volatility_pct"] + 1e-2
+
+
+def test_v3_semantic_intent_classifier_trains_and_predicts():
+    texts = [
+        "VUAG和CSP1持仓重叠高吗？",
+        "check overlap between ETFs",
+        "对比VUAG和SWDA哪个更好",
+        "compare SWDA vs VWRP fees",
+        "分析我的整体ETF组合配置",
+        "overall portfolio allocation review",
+        "今天NVDA涨了多少？",
+        "what is the latest market price?",
+    ] * 4
+    labels = ["overlap", "overlap", "compare", "compare", "portfolio", "portfolio", "ask", "ask"] * 4
+
+    clf = SemanticIntentClassifier(embedder=HashingDenseEmbedder(dim=128))
+    info = clf.fit(texts, labels, epochs=25, batch_size=8)
+    assert info["train_samples"] == len(texts)
+
+    pred = clf.predict("VUAG和CSP1持仓重叠吗？")
+    assert pred["intent"] == "overlap"
+    assert 0.0 <= pred["confidence"] <= 1.0
+
+
+def test_quant_api_endpoints():
+    app = create_app(db_manager=DatabaseManager("sqlite+aiosqlite:///:memory:"))
+    df = _synthetic_prices(100)
+
+    with (
+        patch("fundpilot.api.server.fetch_close_matrix", return_value=df),
+        TestClient(app) as client,
+    ):
+        corr_resp = client.get("/api/quant/correlation", params={"tickers": "VUAG,CSP1,TLT", "period": "6mo"})
+        assert corr_resp.status_code == 200
+        assert corr_resp.json()["tickers"] == ["VUAG", "CSP1", "TLT"]
+
+        risk_resp = client.post(
+            "/api/quant/risk",
+            json={
+                "tickers": ["VUAG", "CSP1", "TLT"],
+                "period": "1y",
+                "n_paths": 5_000,
+                "horizon_days": 63,
+                "backend": "numpy",
+            },
+        )
+        assert risk_resp.status_code == 200
+        body = risk_resp.json()
+        assert body["monte_carlo"]["backend_used"] == "numpy"
+        assert body["monte_carlo"]["n_paths"] == 5_000
+        assert "max_sharpe" in body["efficient_frontier"]
+        assert len(body["correlation"]["matrix"]) == 3

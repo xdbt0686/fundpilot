@@ -13,6 +13,7 @@ from fundpilot.ml.router import (
     extract_tickers,
     rule_based_intent,
 )
+from fundpilot.ml.semantic_classifier import SemanticIntentClassifier
 
 __all__ = [
     "INTENT_ASK",
@@ -21,6 +22,7 @@ __all__ = [
     "INTENT_PORTFOLIO",
     "IntentClassifier",
     "Router",
+    "SemanticIntentClassifier",
     "classify_intent",
     "extract_tickers",
     "get_classifier",

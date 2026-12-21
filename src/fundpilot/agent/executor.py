@@ -179,6 +179,41 @@ def _run_tool(
         retrieval = get_retriever().search(query, top_k=top_k, ticker=ticker)
         return retrieval.to_dict()
 
+    if tool == "risk_sim":
+        from fundpilot.quant.metrics import (
+            compute_asset_risk_metrics,
+            compute_correlation_matrix,
+            compute_log_returns,
+            fetch_close_matrix,
+        )
+        from fundpilot.quant.monte_carlo import (
+            simulate_efficient_frontier,
+            simulate_portfolio_mc,
+        )
+
+        raw_tickers = task.args.get("tickers") or extract_tickers(task.task, watchlist) or watchlist[:6]
+        tickers = [str(t).upper().strip() for t in raw_tickers if str(t).strip()][:12]
+        period = str(task.args.get("period", "1y"))
+        n_paths = min(int(task.args.get("n_paths", 50_000)), 200_000)
+
+        prices_df = fetch_close_matrix(tickers, period=period)
+        if prices_df.empty or len(prices_df) < 15:
+            return {"error": f"Insufficient historical data for {tickers}"}
+
+        log_ret = compute_log_returns(prices_df)
+        cols = list(log_ret.columns)
+        mu = log_ret.mean().to_numpy()
+        cov = log_ret.cov().to_numpy()
+
+        mc = simulate_portfolio_mc(cols, mu, cov, n_paths=n_paths, backend="auto")
+        frontier = simulate_efficient_frontier(cols, mu, cov, n_portfolios=30_000, backend="auto")
+        return {
+            "monte_carlo": mc.to_dict(),
+            "efficient_frontier": frontier,
+            "correlation": compute_correlation_matrix(prices_df),
+            "asset_metrics": compute_asset_risk_metrics(prices_df),
+        }
+
     return None
 
 
