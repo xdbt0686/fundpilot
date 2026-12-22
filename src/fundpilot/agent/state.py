@@ -43,6 +43,7 @@ class PendingApproval(BaseModel):
     tool_name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
     reason: str = ""
+    batch_index: int = 0
     created_at: str = Field(default_factory=utc_now_iso)
 
 
@@ -66,6 +67,7 @@ class AgentState(BaseModel):
     seen_call_signatures: dict[str, int] = Field(default_factory=dict)
     spans: list[AgentSpan] = Field(default_factory=list)
     pending_approval: PendingApproval | None = None
+    pending_approval_queue: list[PendingApproval] = Field(default_factory=list)
 
     draft_answer: str = ""
     final_answer: str = ""
@@ -116,6 +118,7 @@ class AgentState(BaseModel):
             "pending_approval": (
                 self.pending_approval.model_dump(mode="json") if self.pending_approval else None
             ),
+            "pending_approval_queue_size": len(self.pending_approval_queue),
             "rag_hits": self.rag_hits,
             "usage": {
                 "prompt_tokens": self.total_prompt_tokens,

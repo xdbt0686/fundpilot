@@ -232,6 +232,7 @@ class AgentRuntime:
         on_checkpoint: CheckpointCallback | None = None,
     ) -> dict[str, Any]:
         """Resume a paused WAITING_APPROVAL checkpoint after a human HITL decision."""
+        started = time.perf_counter()
         emit: EventCallback = on_event or (lambda _ev: None)
         if state.status != AgentStatus.WAITING_APPROVAL or state.pending_approval is None:
             raise ValueError(
@@ -270,7 +271,7 @@ class AgentRuntime:
                 state,
                 ToolCallRequest(id=pending.call_id, name=pending.tool_name, arguments=final_args),
                 res,
-                idx=0,
+                idx=pending.batch_index,
                 emit=emit,
             )
         else:
@@ -310,6 +311,16 @@ class AgentRuntime:
                     output_summary={"decision": "reject", "reason": reason},
                 )
             )
+
+        # If more approval-gated tool calls remain from the same assistant turn, pause on the
+        # next one before calling the LLM so every tool_call_id receives a matching observation.
+        if state.pending_approval_queue:
+            next_pending = state.pending_approval_queue.pop(0)
+            self._pause_for_approval(state, next_pending, emit=emit)
+            if on_checkpoint:
+                on_checkpoint(state)
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            return state.to_run_summary(latency_ms)
 
         if on_checkpoint:
             on_checkpoint(state)
@@ -495,6 +506,39 @@ class AgentRuntime:
         latency_ms = int((time.perf_counter() - started) * 1000)
         return state.to_run_summary(latency_ms)
 
+    @staticmethod
+    def _pause_for_approval(
+        state: AgentState,
+        pending: PendingApproval,
+        *,
+        emit: EventCallback,
+    ) -> None:
+        """Transition state into WAITING_APPROVAL for the given pending tool call."""
+        state.pending_approval = pending
+        state.status = AgentStatus.WAITING_APPROVAL
+        state.record_span(
+            AgentSpan(
+                step=state.step,
+                kind="approval_gate",
+                name=pending.tool_name,
+                status="blocked",
+                input_data={"arguments": pending.arguments},
+                output_summary={
+                    "reason": pending.reason,
+                    "queued_remaining": len(state.pending_approval_queue),
+                },
+            )
+        )
+        emit(
+            {
+                "type": "approval_required",
+                "thread_id": state.thread_id,
+                "step": state.step,
+                "approval": pending.model_dump(mode="json"),
+                "queued_remaining": len(state.pending_approval_queue),
+            }
+        )
+
     def _execute_tool_batch(
         self,
         state: AgentState,
@@ -503,9 +547,20 @@ class AgentRuntime:
         *,
         emit: EventCallback,
     ) -> bool:
-        """Execute a batch of tool calls in parallel; return True if paused for HITL approval."""
-        runnable: list[tuple[int, ToolCallRequest]] = []
+        """Execute read-only tools in parallel and queue any HITL-gated calls without dropping peers.
 
+        Partitioning the whole batch first guarantees that:
+        1. Read-only sibling calls emitted in the same turn always run and persist their
+           ``role="tool"`` observations before pausing for human approval.
+        2. Multiple approval-required calls in the same turn are queued in
+           ``state.pending_approval_queue`` and resolved sequentially across checkpoints.
+        3. Every ``tool_call_id`` in the assistant turn receives a matching tool observation
+           before the next LLM call (preserving OpenAI/DeepSeek/Ollama message invariants).
+        """
+        runnable: list[tuple[int, ToolCallRequest]] = []
+        approvals_needed: list[PendingApproval] = []
+
+        # Phase 1: Partition the entire tool batch (never return early mid-loop)
         for idx, tc in enumerate(tool_calls):
             spec = self.registry.get(tc.name)
 
@@ -523,32 +578,16 @@ class AgentRuntime:
                     if isinstance(probe.output, dict)
                     else tc.arguments
                 )
-                state.pending_approval = PendingApproval(
-                    call_id=tc.id,
-                    tool_name=spec.name,
-                    arguments=proposed,
-                    reason=probe.error or f"Action '{spec.name}' requires human approval.",
-                )
-                state.status = AgentStatus.WAITING_APPROVAL
-                state.record_span(
-                    AgentSpan(
-                        step=state.step,
-                        kind="approval_gate",
-                        name=spec.name,
-                        status="blocked",
-                        input_data={"arguments": proposed},
-                        output_summary={"reason": state.pending_approval.reason},
+                approvals_needed.append(
+                    PendingApproval(
+                        call_id=tc.id,
+                        tool_name=spec.name,
+                        arguments=proposed,
+                        reason=probe.error or f"Action '{spec.name}' requires human approval.",
+                        batch_index=idx,
                     )
                 )
-                emit(
-                    {
-                        "type": "approval_required",
-                        "thread_id": state.thread_id,
-                        "step": state.step,
-                        "approval": state.pending_approval.model_dump(mode="json"),
-                    }
-                )
-                return True
+                continue
 
             # 2. Duplicate loop circuit breaker
             sig = _canonical_call_signature(tc)
@@ -571,34 +610,36 @@ class AgentRuntime:
             state.seen_call_signatures[sig] = prev_count + 1
             runnable.append((idx, tc))
 
-        if not runnable:
-            return False
-
-        # 3. Execute read-only tools concurrently
+        # Phase 2: Execute ALL read-only sibling calls before pausing on HITL
         if len(runnable) == 1:
             idx, tc = runnable[0]
             emit({"type": "tool_start", "step": state.step, "id": tc.id, "tool": tc.name, "arguments": tc.arguments})
             res = self.registry.execute(tc.name, tc.arguments, ctx, approved=False)
             self._record_tool_observation(state, tc, res, idx=idx, emit=emit)
-            return False
+        elif len(runnable) > 1:
+            workers = min(self.max_workers, len(runnable))
+            ordered_results: dict[int, tuple[ToolCallRequest, ToolExecutionResult]] = {}
+            for _, tc in runnable:
+                emit({"type": "tool_start", "step": state.step, "id": tc.id, "tool": tc.name, "arguments": tc.arguments})
 
-        workers = min(self.max_workers, len(runnable))
-        ordered_results: dict[int, tuple[ToolCallRequest, ToolExecutionResult]] = {}
-        for _, tc in runnable:
-            emit({"type": "tool_start", "step": state.step, "id": tc.id, "tool": tc.name, "arguments": tc.arguments})
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                future_map = {
+                    pool.submit(self.registry.execute, tc.name, tc.arguments, ctx, approved=False): (idx, tc)
+                    for idx, tc in runnable
+                }
+                for future in as_completed(future_map):
+                    idx, tc = future_map[future]
+                    ordered_results[idx] = (tc, future.result())
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            future_map = {
-                pool.submit(self.registry.execute, tc.name, tc.arguments, ctx, approved=False): (idx, tc)
-                for idx, tc in runnable
-            }
-            for future in as_completed(future_map):
-                idx, tc = future_map[future]
-                ordered_results[idx] = (tc, future.result())
+            for idx in sorted(ordered_results):
+                tc, res = ordered_results[idx]
+                self._record_tool_observation(state, tc, res, idx=idx, emit=emit)
 
-        for idx in sorted(ordered_results):
-            tc, res = ordered_results[idx]
-            self._record_tool_observation(state, tc, res, idx=idx, emit=emit)
+        # Phase 3: If any approval-gated calls exist, pause on the first and queue the rest
+        if approvals_needed:
+            state.pending_approval_queue = approvals_needed[1:]
+            self._pause_for_approval(state, approvals_needed[0], emit=emit)
+            return True
 
         return False
 

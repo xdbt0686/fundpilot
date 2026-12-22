@@ -313,3 +313,199 @@ def test_hitl_approval_interrupt_checkpoint_and_resume():
     assert resumed["status"] == "completed"
     assert executed_payloads == [{"tickers": ["VUAG", "XNAQ", "VWRP"]}]
     assert resumed["pending_approval"] is None
+
+
+def test_hitl_mixed_batch_preserves_sibling_readonly_tools_and_message_contract():
+    """Regression test: [poll, update_focus_tickers, profile] must NOT drop poll or profile."""
+    poll_runs = 0
+    profile_runs = 0
+    focus_runs: list[list[str]] = []
+
+    class _EmptyArgs(BaseModel):
+        pass
+
+    class _TickerArgs(BaseModel):
+        ticker: str
+
+    class _FocusArgs(BaseModel):
+        tickers: list[str] = Field(..., min_length=1)
+
+    def _run_poll(_args: _EmptyArgs, _ctx: ToolContext) -> dict[str, Any]:
+        nonlocal poll_runs
+        poll_runs += 1
+        return {"VUAG": {"price": 102.5, "daily_change_pct": 1.85}}
+
+    def _run_profile(args: _TickerArgs, _ctx: ToolContext) -> dict[str, Any]:
+        nonlocal profile_runs
+        profile_runs += 1
+        return {"ticker": args.ticker, "ter": "0.20%"}
+
+    def _run_focus(args: _FocusArgs, _ctx: ToolContext) -> dict[str, Any]:
+        focus_runs.append(list(args.tickers))
+        return {"focus_tickers": args.tickers, "updated": True}
+
+    reg = ToolRegistry()
+    reg.register(ToolSpec(name="poll", description="Poll prices", args_schema=_EmptyArgs, handler=_run_poll))
+    reg.register(ToolSpec(name="profile", description="ETF profile", args_schema=_TickerArgs, handler=_run_profile))
+    reg.register(
+        ToolSpec(
+            name="update_focus_tickers",
+            description="Update focus tickers",
+            args_schema=_FocusArgs,
+            handler=_run_focus,
+            permission=ToolPermission.REQUIRES_APPROVAL,
+        )
+    )
+
+    provider = _ScriptedProvider(
+        [
+            LLMResponse(
+                tool_calls=[
+                    ToolCallRequest(id="c1", name="poll", arguments={}),
+                    ToolCallRequest(
+                        id="c2",
+                        name="update_focus_tickers",
+                        arguments={"tickers": ["VUAG", "XNAQ"]},
+                    ),
+                    ToolCallRequest(id="c3", name="profile", arguments={"ticker": "XNAQ"}),
+                ]
+            ),
+            LLMResponse(content="VUAG 今日上涨 +1.85%，XNAQ 费率 0.20%，并已更新重点关注列表。"),
+        ]
+    )
+
+    checkpoints: list[dict[str, Any]] = []
+    runtime = AgentRuntime(provider=provider, registry=reg)
+
+    paused = runtime.run(
+        "查行情和 XNAQ 费率，并更新重点关注",
+        current_poll=_sample_poll(),
+        watchlist=["VUAG", "XNAQ"],
+        on_checkpoint=lambda st: checkpoints.append(st.to_checkpoint_dict()),
+    )
+
+    # Both sibling read-only tools MUST have executed BEFORE pausing at HITL
+    assert paused["status"] == "waiting_approval"
+    assert paused["pending_approval"]["call_id"] == "c2"
+    assert paused["pending_approval_queue_size"] == 0
+    assert poll_runs == 1
+    assert profile_runs == 1
+    assert focus_runs == []
+
+    # Rehydrate from JSON checkpoint and approve
+    rehydrated = AgentState.from_checkpoint_dict(checkpoints[-1])
+    pre_resume_tool_ids = {m["tool_call_id"] for m in rehydrated.messages if m.get("role") == "tool"}
+    assert pre_resume_tool_ids == {"c1", "c3"}
+
+    resumed = runtime.resume(rehydrated, decision="approve", current_poll=_sample_poll())
+    assert resumed["status"] == "completed"
+    # Sibling read-only tools ran exactly once (neither lost nor duplicated)
+    assert poll_runs == 1
+    assert profile_runs == 1
+    assert focus_runs == [["VUAG", "XNAQ"]]
+    assert set(resumed["tools_used"]) == {"poll", "profile", "update_focus_tickers"}
+
+    # Strict OpenAI/DeepSeek Chat Completions invariant: every tool_call_id has a tool message
+    second_llm_messages = provider.calls[1]
+    assistant_msg = next(m for m in second_llm_messages if m.get("role") == "assistant")
+    expected_ids = {tc["id"] for tc in assistant_msg["tool_calls"]}
+    observed_ids = {m["tool_call_id"] for m in second_llm_messages if m.get("role") == "tool"}
+    assert expected_ids == {"c1", "c2", "c3"}
+    assert observed_ids == expected_ids
+
+
+def test_hitl_multiple_approval_tools_in_same_turn_queue_sequentially():
+    """Regression test: [poll, update_focus_tickers, save_rebalance_plan] pauses sequentially."""
+    focus_calls: list[list[str]] = []
+    plan_calls: list[str] = []
+
+    class _FocusArgs(BaseModel):
+        tickers: list[str] = Field(..., min_length=1)
+
+    class _PlanArgs(BaseModel):
+        title: str
+
+    reg = build_default_registry()
+    reg.register(
+        ToolSpec(
+            name="update_focus_tickers",
+            description="Update focus tickers",
+            args_schema=_FocusArgs,
+            handler=lambda args, _ctx: (focus_calls.append(args.tickers) or {"updated": True}),
+            permission=ToolPermission.REQUIRES_APPROVAL,
+        )
+    )
+    reg.register(
+        ToolSpec(
+            name="save_rebalance_plan",
+            description="Save rebalance plan",
+            args_schema=_PlanArgs,
+            handler=lambda args, _ctx: (plan_calls.append(args.title) or {"saved": True}),
+            permission=ToolPermission.REQUIRES_APPROVAL,
+        )
+    )
+
+    provider = _ScriptedProvider(
+        [
+            LLMResponse(
+                tool_calls=[
+                    ToolCallRequest(id="c1", name="poll", arguments={}),
+                    ToolCallRequest(id="c2", name="update_focus_tickers", arguments={"tickers": ["VUAG"]}),
+                    ToolCallRequest(id="c3", name="save_rebalance_plan", arguments={"title": "Q4 Plan"}),
+                ]
+            ),
+            LLMResponse(content="已更新关注列表并取消保存再平衡计划，VUAG 今日上涨 +1.85%。"),
+        ]
+    )
+
+    checkpoints: list[dict[str, Any]] = []
+    runtime = AgentRuntime(provider=provider, registry=reg)
+
+    # Turn 1: poll executes, pauses on c2 with c3 queued
+    paused_1 = runtime.run(
+        "查行情、更新关注列表并保存再平衡计划",
+        current_poll=_sample_poll(),
+        watchlist=["VUAG"],
+        on_checkpoint=lambda st: checkpoints.append(st.to_checkpoint_dict()),
+    )
+    assert paused_1["status"] == "waiting_approval"
+    assert paused_1["pending_approval"]["call_id"] == "c2"
+    assert paused_1["pending_approval_queue_size"] == 1
+    assert len(provider.calls) == 1
+
+    # First resume: approve c2 -> executes c2, MUST pause on c3 WITHOUT calling LLM prematurely!
+    st_1 = AgentState.from_checkpoint_dict(checkpoints[-1])
+    paused_2 = runtime.resume(
+        st_1,
+        decision="approve",
+        current_poll=_sample_poll(),
+        on_checkpoint=lambda st: checkpoints.append(st.to_checkpoint_dict()),
+    )
+    assert paused_2["status"] == "waiting_approval"
+    assert paused_2["pending_approval"]["call_id"] == "c3"
+    assert paused_2["pending_approval_queue_size"] == 0
+    assert focus_calls == [["VUAG"]]
+    assert plan_calls == []
+    assert len(provider.calls) == 1  # LLM NOT called until c3 is also resolved!
+
+    # Second resume: reject c3 -> records user_rejected for c3 and THEN calls LLM with all 3 observations
+    st_2 = AgentState.from_checkpoint_dict(checkpoints[-1])
+    final = runtime.resume(
+        st_2,
+        decision="reject",
+        rejection_reason="暂不保存计划",
+        current_poll=_sample_poll(),
+        on_checkpoint=lambda st: checkpoints.append(st.to_checkpoint_dict()),
+    )
+    assert final["status"] == "completed"
+    assert final["pending_approval"] is None
+    assert final["pending_approval_queue_size"] == 0
+    assert focus_calls == [["VUAG"]]
+    assert plan_calls == []
+    assert len(provider.calls) == 2
+
+    # Verify all 3 tool_call_ids have matching role="tool" observations in the resumed LLM call
+    tool_msgs = [m for m in provider.calls[1] if m.get("role") == "tool"]
+    assert {m["tool_call_id"] for m in tool_msgs} == {"c1", "c2", "c3"}
+    c3_msg = next(m for m in tool_msgs if m["tool_call_id"] == "c3")
+    assert "user_rejected" in c3_msg["content"]
