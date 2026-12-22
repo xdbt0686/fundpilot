@@ -85,6 +85,13 @@ class AgentMemoryCreateRequest(BaseModel):
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
 
 
+class FilingUploadRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=200)
+    content_b64: str = Field(..., min_length=1)
+    ticker: str | None = Field(default=None, max_length=24)
+    index_to_rag: bool = True
+
+
 class BacktestRequest(BaseModel):
     tickers: list[str] | None = None
     weights: list[float] | None = None

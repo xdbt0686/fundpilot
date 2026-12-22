@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from fundpilot.agent.tools.actions import get_action_tool_specs
 from fundpilot.agent.tools.registry import ToolContext, ToolPermission, ToolRegistry, ToolSpec
+from fundpilot.agent.tools.research import get_research_tool_specs
 from fundpilot.ml.router import extract_tickers
 
 # ── Pydantic Tool Input Schemas ───────────────────────────────────────────────
@@ -354,6 +355,8 @@ def build_default_registry() -> ToolRegistry:
         reg.register(spec)
     for action_spec in get_action_tool_specs():
         reg.register(action_spec)
+    for research_spec in get_research_tool_specs():
+        reg.register(research_spec)
     return reg
 
 

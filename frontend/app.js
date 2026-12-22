@@ -51,6 +51,10 @@
       risk_done: "组合风控模拟完成",
       risk_fail: "组合风控模拟失败",
       btn_focus_ask: "分析重点关注",
+      btn_deep_scan: "持仓新闻风险深扫",
+      btn_upload_filing: "上传财报 PDF 浏览",
+      deep_scan_prompt: "请以自主研究模式对我当前持仓/重点关注标的（{tickers}）执行一次深度风险扫描：1）调用 fetch_live_news 检索最新新闻并排查监管、诉讼、盈利预警、关税或供应链等潜在风险；2）调用 list_filings / read_filing_section 浏览可用财报或 SEC 10-K/10-Q 的 Risk Factors 与核心财务章节；3）结合当前风险敞口给出带 [1][2] 引用编号的风险雷达与具体应对建议。",
+      filing_prompt: "请浏览我刚刚上传的财报/文档 {filename}（调用 read_filing_section 分别查阅核心财务指标、管理层讨论与主要风险因素 Risk Factors），结合我的当前持仓与投资偏好给出带引用的专业解读与操作建议。",
       focus_only: "★ 仅看重点",
       focus_empty_hint: "请先在右下角表格中点击 ☆ 标星选择重点关注标的",
       focus_ask_template: "请重点分析我标星关注的标的：{tickers}，总结它们的今日表现、技术强弱、持仓重叠及需要警惕的风险。",
@@ -144,6 +148,10 @@
       risk_done: "Risk simulation complete",
       risk_fail: "Risk simulation failed",
       btn_focus_ask: "Analyze Focused",
+      btn_deep_scan: "Deep News & Filing Scan",
+      btn_upload_filing: "Upload Filing PDF",
+      deep_scan_prompt: "Run an autonomous deep risk & filing scan on my active holdings/focus tickers ({tickers}): 1) call fetch_live_news to detect emerging corporate/regulatory/guidance risks; 2) call list_filings and read_filing_section to inspect available PDFs or SEC 10-K/10-Q Risk Factors & financials; 3) synthesize a citation-grounded risk radar with actionable portfolio recommendations.",
+      filing_prompt: "Browse the newly uploaded filing {filename} using read_filing_section (inspect key financial metrics, MD&A, and Risk Factors), then provide a citation-grounded summary and recommendation tailored to my holdings and profile.",
       focus_only: "★ Focus Only",
       focus_empty_hint: "Click ☆ next to any ticker in the table to star your focus list first",
       focus_ask_template: "Focus on my starred assets: {tickers}. Summarize their latest price moves, technical momentum, overlap, and key risks.",
@@ -871,6 +879,59 @@
       setStatus(`${t("t212_sync_fail")}: ${err.message}`);
       el.t212Content.innerHTML = `<div class="obs-row">${escapeHtml(t("t212_sync_fail"))}: ${escapeHtml(err.message)}</div>`;
     } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runDeepRiskScan() {
+    // Switch to Autonomous v3 mode automatically
+    state.askMode = "agent_v3";
+    document.querySelectorAll(".mode-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mode === "agent_v3");
+    });
+    const tickers = state.focusSet.size
+      ? Array.from(state.focusSet).join(", ")
+      : "synced Trading 212 holdings / watchlist";
+    el.questionInput.value = t("deep_scan_prompt", { tickers });
+    await askAI();
+  }
+
+  async function handleFilingFileUpload(event) {
+    const file = event.target.files && event.target.files[0];
+    if (!file) return;
+    event.target.value = "";
+
+    setBusy(true);
+    setStatus(`Uploading ${file.name}…`);
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let binary = "";
+      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+      const contentB64 = btoa(binary);
+
+      const data = await apiJson("/api/filings/upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          filename: file.name,
+          content_b64: contentB64,
+          ticker: state.selectedTicker || null,
+          index_to_rag: true,
+        }),
+      });
+      setStatus(`Uploaded ${data.filename} (${data.page_count}p, ${data.chunks_indexed} chunks indexed)`);
+
+      // Pre-fill autonomous v3 filing analysis prompt & trigger immediately
+      state.askMode = "agent_v3";
+      document.querySelectorAll(".mode-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.mode === "agent_v3");
+      });
+      el.questionInput.value = t("filing_prompt", { filename: data.filename });
+      setBusy(false);
+      await askAI();
+    } catch (err) {
+      setStatus(`Upload failed: ${err.message}`);
       setBusy(false);
     }
   }
@@ -1677,6 +1738,9 @@
       if (event.target === el.riskModal) el.riskModal.classList.add("hidden");
     });
     $("btn-rag-ingest").addEventListener("click", ingestRag);
+    $("btn-deep-scan").addEventListener("click", runDeepRiskScan);
+    $("btn-upload-filing").addEventListener("click", () => $("filing-file-input").click());
+    $("filing-file-input").addEventListener("change", handleFilingFileUpload);
     el.metricsPill.addEventListener("click", () => {
       el.obsModal.classList.remove("hidden");
       loadObservabilityTab(obsActiveTab);

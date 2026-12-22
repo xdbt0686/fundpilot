@@ -35,6 +35,7 @@ from fundpilot.api.schemas import (
     AskRequest,
     BacktestRequest,
     ChartRequest,
+    FilingUploadRequest,
     FocusTickersRequest,
     InspectRequest,
     RagIngestRequest,
@@ -58,6 +59,7 @@ from fundpilot.config import (
     save_t212_config,
     utc_now_iso,
 )
+from fundpilot.data.filings import list_local_filings, save_uploaded_filing
 from fundpilot.data.price_provider import fetch_ohlcv_bars
 from fundpilot.data.trading212 import Trading212Client, Trading212Error
 from fundpilot.db.repository import FundPilotRepository
@@ -1268,6 +1270,73 @@ def create_app(
     @application.get("/api/rebalance/plans")
     async def list_rebalance_plans(limit: int = Query(default=20, ge=1, le=100)):
         return {"plans": await repo.list_rebalance_plans(limit=limit)}
+
+    @application.get("/api/filings")
+    async def list_filings_api(ticker: str | None = Query(default=None)):
+        return {"filings": await asyncio.to_thread(list_local_filings, ticker=ticker)}
+
+    @application.post("/api/filings/upload", dependencies=[Depends(verify_write_token)])
+    async def upload_filing_api(req: FilingUploadRequest):
+        """Upload a financial report PDF/Markdown/TXT filing and optionally index into Hybrid RAG."""
+        try:
+            raw_bytes = base64.b64decode(req.content_b64, validate=True)
+        except Exception as exc:
+            raise HTTPException(400, f"Invalid base64 payload: {exc}") from exc
+
+        try:
+            saved = await asyncio.to_thread(
+                save_uploaded_filing,
+                req.filename,
+                raw_bytes,
+                ticker=req.ticker,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:
+            logger.exception("/api/filings/upload failed")
+            raise HTTPException(500, str(exc)) from exc
+
+        chunks_indexed = 0
+        if req.index_to_rag and saved.get("text"):
+            try:
+                from fundpilot.rag.chunker import SourceDocument
+
+                doc = SourceDocument(
+                    doc_id=f"filing_{saved['filename']}",
+                    title=saved["filename"],
+                    content=saved["text"],
+                    ticker=saved.get("ticker"),
+                    source="Uploaded Financial Filing",
+                    published_at=utc_now_iso(),
+                )
+                ret = _get_rag()
+                existing_docs = await repo.list_rag_documents(limit=500)
+                await repo.upsert_rag_documents([doc.to_dict()])
+                all_docs = [
+                    SourceDocument(
+                        doc_id=d["doc_id"],
+                        title=d["title"],
+                        content=d["content"],
+                        ticker=d.get("ticker"),
+                        source=d.get("source") or "",
+                        url=d.get("url") or "",
+                        published_at=d.get("published_at"),
+                    )
+                    for d in existing_docs
+                ] + [doc]
+                chunks_indexed = await asyncio.to_thread(ret.index_documents, all_docs)
+                _get_cache().clear()
+            except Exception as exc:
+                logger.warning("RAG indexing after filing upload failed: %s", exc)
+
+        return {
+            "ok": True,
+            "filename": saved["filename"],
+            "ticker": saved.get("ticker"),
+            "page_count": saved["page_count"],
+            "headings": saved["headings"],
+            "chunks_indexed": chunks_indexed,
+        }
 
     @application.get("/api/agent/memories")
     async def list_agent_memories(
